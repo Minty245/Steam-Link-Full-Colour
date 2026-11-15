@@ -165,16 +165,6 @@ static uint32_t packed_height(uint32_t h, int mode)
 	return ((h + h / 3) + 15u) & ~15u;
 }
 
-// HEVC level limit on picture size (MaxLumaPs, table A.8): vrlink sets a level for its own size; a taller picture can
-// exceed it (0.0.1: 1344x7168 > level 5.x's 8,912,896 samples -> NV_ENC_ERR_INVALID_PARAM).
-static uint64_t hevc_max_luma_ps(uint32_t level)
-{
-	if (level == NV_ENC_LEVEL_AUTOSELECT) return ~0ull;
-	if (level < NV_ENC_LEVEL_HEVC_4) return 1114112;
-	if (level < NV_ENC_LEVEL_HEVC_5) return 2228224;
-	if (level < NV_ENC_LEVEL_HEVC_6) return 8912896;
-	return 35651584;
-}
 static const uint32_t kFrameMaxHeight = 8192;   // the Frame's decoder (probe, 2026-11-15)
 
 // In-band marker for the headset (SEI user_data_unregistered on every picture).
@@ -624,15 +614,15 @@ static NVENCSTATUS NVENCAPI hook_Reconfigure(void *encoder, NV_ENC_RECONFIGURE_P
 	}
 	if (ip.darHeight == vh) ip.darHeight = ph;
 	ip.encodeHeight = ph;
-	// raise the HEVC level if vrlink's is too low for the taller picture (copy of vrlink's config, theirs untouched)
+	// HEVC level: vrlink's is chosen for its own picture. A taller one can exceed both the level's picture size
+	// (MaxLumaPs, 0.0.1: 1344x7168) and its sample rate at Steam Link's frame rate (0.1.0: 1280x6832 and 960x7680 at
+	// 4:2:2 / 4:4:4 failed with "Invalid Level" although under MaxLumaPs). NVENC picks the level for every packed
+	// picture (copy of vrlink's config, theirs untouched); the Frame decodes up to level 6.2.
 	static NV_ENC_CONFIG cfg;
 	if (ip.encodeConfig) {
-		uint32_t lvl = ip.encodeConfig->encodeCodecConfig.hevcConfig.level;
-		if ((uint64_t)ip.encodeWidth * ph > hevc_max_luma_ps(lvl)) {
-			cfg = *ip.encodeConfig;
-			cfg.encodeCodecConfig.hevcConfig.level = NV_ENC_LEVEL_AUTOSELECT;
-			ip.encodeConfig = &cfg;
-		}
+		cfg = *ip.encodeConfig;
+		cfg.encodeCodecConfig.hevcConfig.level = NV_ENC_LEVEL_AUTOSELECT;
+		ip.encodeConfig = &cfg;
 	}
 	// a layout change mid-stream: new sequence (the size changes) and a keyframe
 	if (g_cfg_encoder == encoder && (g_applied_mode != mode || g_cfg_ph != ph)) { q.resetEncoder = 1; q.forceIDR = 1; }
