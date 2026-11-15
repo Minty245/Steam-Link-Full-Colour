@@ -1,0 +1,8 @@
+# Steam Link Full Colour settings. Copy to %LOCALAPPDATA%\SteamLinkFullColour\settings.txt; changes apply within a second.
+# mode: 422 (default), 444, or off (Steam Link's own 4:2:0 stream). 4:4:4 doubles the picture height, so it needs a
+#   stream at most 1024 wide (the headset decodes up to 8192 tall); wider streams use 4:2:2 automatically.
+mode=422
+# luma_adjust: 1 (default) keeps the brightness of thin coloured detail exact with 4:2:2 (Steam Link does the same for 4:2:0)
+luma_adjust=1
+# colour_qp: QP offset for the packed colour planes; positive = fewer bits for colour (e.g. 2), negative = more
+colour_qp=0

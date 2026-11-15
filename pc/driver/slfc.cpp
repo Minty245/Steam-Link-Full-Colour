@@ -1,17 +1,17 @@
-// Steam Link Full Colour - SteamVR driver (driver_slfc.dll) that reshapes vrlink's HEVC stream.
+// Steam Link Full Colour - SteamVR driver (driver_slfc.dll): full-colour HEVC for the Steam Frame.
 // SPDX-License-Identifier: MIT
 //
-// Goal: full-colour (4:2:2, later 4:4:4) HEVC for the Steam Frame, whose hardware decoder only does 4:2:0. The extra
-// colour samples travel in a taller 4:2:0 picture and the headset unpacks them.
-//
-// Phase 0 ("tall" test, this file): only makes vrlink's HEVC picture taller (H -> H*4/3, e.g. 768x3072 -> 768x4096).
-// vrlink's own 4:2:0 picture is copied into the top, the rest is black. Answers whether the Frame (vrlink client +
-// vrcompositor) still shows the picture correctly when the stream is taller than the atlas.
+// The Frame's hardware decoder only decodes 4:2:0 HEVC, so the extra colour samples travel inside a taller 4:2:0
+// picture (layouts: see "Picture geometry" below) and the headset's layer (Steam Link Pyrowave's Frame layer, v7.26+,
+// full colour armed) rebuilds the full-colour picture for vrcompositor. Each picture carries an SEI marker with the
+// layout. The colour comes from vrlink's RGB atlas (as in Steam Link Pyrowave), converted the way vrlink does it
+// (BT.709 full range; 4:2:2 chroma with vrlink's 8-tap filter and luma adjustment).
 //
 // Hooking is the Steam Link Pyrowave backend's (pc/encoder/slp_nvenc_hook.cpp, same author/licence): patch
-// driver_vrlink.dll's imports of NvEncodeAPICreateInstance / GetProcAddress, then swap entries of the NVENC function
-// list. Kill switch: %TEMP%\slfc_off (checked at SteamVR start). Does nothing while the Pyrowave backend is loaded.
-// Log: %LOCALAPPDATA%\SteamLinkFullColour\logs\slfc.log
+// driver_vrlink.dll's imports of NvEncodeAPICreateInstance / GetProcAddress / D3D11CreateDevice, then swap entries of
+// the NVENC function list and ID3D11Device::CreateTexture2D (to find the atlas). Kill switch: %TEMP%\slfc_off
+// (checked at SteamVR start). Does nothing while the Pyrowave backend is loaded.
+// Settings: %LOCALAPPDATA%\SteamLinkFullColour\settings.txt. Log: %LOCALAPPDATA%\SteamLinkFullColour\logs\slfc.log
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -36,6 +36,10 @@
 
 #include "nvEncodeAPI.h"
 #include "openvr_driver.h"
+
+#ifndef SLFC_VERSION
+#define SLFC_VERSION "dev"
+#endif
 
 // ---------------------------------------------------------------------------------------------------------------
 // Log (from slp_nvenc_hook.cpp)
@@ -94,10 +98,72 @@ static double now_ms()
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Picture geometry
+// Settings: %LOCALAPPDATA%\SteamLinkFullColour\settings.txt, re-read about once a second
+//   mode=422 | 444 | off      colour layout (default 422)
+//   luma_adjust=1             4:2:2: Steam Link's luma adjustment for our horizontal chroma reconstruction
+//   colour_qp=0               QP offset for the packed colour planes (positive = fewer bits for colour)
 // ---------------------------------------------------------------------------------------------------------------
-// Phase 0: a third more rows (what packed 4:2:2 needs), rounded up to 16.
-static uint32_t tall_height(uint32_t h) { return ((h + h / 3) + 15u) & ~15u; }
+enum { kModeCopy = 0, kMode422 = 1, kMode444 = 2 };
+struct Settings { int mode = kMode422; int luma_adjust = 1; int colour_qp = 0; };
+static Settings g_set;
+
+static void settings_poll()
+{
+	static double last = -1e9;
+	static FILETIME last_wt = {};
+	static bool had = false;
+	double now = now_ms();
+	if (now - last < 1000.0) return;
+	last = now;
+	wchar_t path[MAX_PATH];
+	DWORD l = GetEnvironmentVariableW(L"LOCALAPPDATA", path, MAX_PATH);
+	if (!l || l > MAX_PATH - 64) return;
+	wcscat(path, L"\\SteamLinkFullColour\\settings.txt");
+	WIN32_FILE_ATTRIBUTE_DATA fa;
+	bool has = GetFileAttributesExW(path, GetFileExInfoStandard, &fa) != 0;
+	if (has == had && (!has || CompareFileTime(&fa.ftLastWriteTime, &last_wt) == 0)) return;
+	had = has;
+	if (has) last_wt = fa.ftLastWriteTime;
+	Settings s;
+	if (has) {
+		FILE *f = _wfopen(path, L"rb");
+		char line[256];
+		while (f && fgets(line, sizeof(line), f)) {
+			char *eq = strchr(line, '=');
+			if (!eq) continue;
+			*eq = 0;
+			char *k = line, *v = eq + 1;
+			while (*k == ' ' || *k == '\t') k++;
+			for (char *e = eq - 1; e >= k && (*e == ' ' || *e == '\t'); --e) *e = 0;
+			while (*v == ' ' || *v == '\t') v++;
+			if (!strcmp(k, "mode")) s.mode = !strncmp(v, "444", 3) ? kMode444 : !strncmp(v, "off", 3) ? -1 : kMode422;
+			else if (!strcmp(k, "luma_adjust")) s.luma_adjust = atoi(v) != 0;
+			else if (!strcmp(k, "colour_qp") || !strcmp(k, "color_qp")) s.colour_qp = std::max(-10, std::min(20, atoi(v)));
+		}
+		if (f) fclose(f);
+	}
+	g_set = s;
+	slfc_log("[SLFC] settings%s: mode %s, luma adjustment %s, colour QP offset %+d", has ? "" : " (no settings.txt: defaults)",
+	         s.mode == kMode444 ? "4:4:4" : s.mode == kMode422 ? "4:2:2" : "off (stock 4:2:0)", s.luma_adjust ? "on" : "off",
+	         s.colour_qp);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Picture geometry. The packed picture is a normal 4:2:0 picture W x Hp; vrlink's W x H picture sits on top.
+//   4:2:2 (Hp = H + E, E >= H/3): luma top = Y'. Chroma planes top (W/2 x H/2) = the even rows of the 4:2:2 chroma
+//     (so the top is also a plain 4:2:0 picture). The odd rows, side by side as O = [Cb odd | Cr odd] (W x H/2):
+//     O rows 0..E-1 in the luma strip (rows H..H+E-1), O rows E..H/2-1 in the chroma planes below the top
+//     (Cb rows -> Cb plane, Cr rows -> Cr plane, from chroma row H/2).
+//   4:4:4 (Hp = 2H): luma top = Y', luma bottom = Cb (W x H), Cb plane = Cr's left half, Cr plane = Cr's right half.
+//   copy (fallback, no atlas): vrlink's own 4:2:0 picture on top, black below.
+// 4:2:2 chroma sample i of a row sits between pixels 2i and 2i+1; the headset rebuilds a pixel's chroma linearly from
+// the two nearest samples (3/4, 1/4), which the luma adjustment assumes.
+// ---------------------------------------------------------------------------------------------------------------
+static uint32_t packed_height(uint32_t h, int mode)
+{
+	if (mode == kMode444) return 2 * h;
+	return ((h + h / 3) + 15u) & ~15u;
+}
 
 // HEVC level limit on picture size (MaxLumaPs, table A.8): vrlink sets a level for its own size; a taller picture can
 // exceed it (0.0.1: 1344x7168 > level 5.x's 8,912,896 samples -> NV_ENC_ERR_INVALID_PARAM).
@@ -109,11 +175,15 @@ static uint64_t hevc_max_luma_ps(uint32_t level)
 	if (level < NV_ENC_LEVEL_HEVC_6) return 8912896;
 	return 35651584;
 }
+static const uint32_t kFrameMaxHeight = 8192;   // the Frame's decoder (probe, 2026-11-15)
+
+// In-band marker for the headset (SEI user_data_unregistered on every picture).
+static const uint8_t kUuid[16] = {'S', 'L', 'F', 'C', '-', 'p', 'a', 'c', 'k', 'e', 'd', '-', 'v', '1', '.', '1'};
 
 // ---------------------------------------------------------------------------------------------------------------
 // NVENC originals
 // ---------------------------------------------------------------------------------------------------------------
-static std::atomic<FARPROC> g_orig_create{nullptr}, g_orig_gpa{nullptr};
+static std::atomic<FARPROC> g_orig_create{nullptr}, g_orig_gpa{nullptr}, g_orig_d3d{nullptr};
 static PNVENCINITIALIZEENCODER g_init;
 static PNVENCRECONFIGUREENCODER g_reconf;
 static PNVENCENCODEPICTURE g_encode;
@@ -132,7 +202,60 @@ static std::mutex g_mx;
 static std::vector<VrTex> g_vrtex;
 
 // ---------------------------------------------------------------------------------------------------------------
-// Our tall pictures (D3D11 on vrlink's device)
+// vrlink's RGB atlas (RGBA16F, W x 4W, gamma-encoded): found when vrlink creates it (as Steam Link Pyrowave does)
+// ---------------------------------------------------------------------------------------------------------------
+static std::atomic<ID3D11Texture2D *> g_atlas{nullptr};
+static std::atomic<uint64_t> g_atlas_gen{0};
+using PFN_CreateTex2D = HRESULT(STDMETHODCALLTYPE *)(ID3D11Device *, const D3D11_TEXTURE2D_DESC *,
+                                                     const D3D11_SUBRESOURCE_DATA *, ID3D11Texture2D **);
+static PFN_CreateTex2D g_orig_ct2d;
+
+static HRESULT STDMETHODCALLTYPE hook_CreateTexture2D(ID3D11Device *d, const D3D11_TEXTURE2D_DESC *desc,
+                                                      const D3D11_SUBRESOURCE_DATA *init, ID3D11Texture2D **out)
+{
+	HRESULT hr = g_orig_ct2d(d, desc, init, out);
+	// vrlink's atlas: R16G16B16A16_FLOAT, height 4 x width, bind SRV|RTV only, no misc flags, one mip (Pyrowave v27)
+	if (SUCCEEDED(hr) && desc && out && *out && desc->Width >= 256 && desc->Height == 4 * desc->Width &&
+	    desc->Format == DXGI_FORMAT_R16G16B16A16_FLOAT && desc->MiscFlags == 0 &&
+	    desc->BindFlags == (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET) && desc->MipLevels <= 1 &&
+	    desc->Usage == D3D11_USAGE_DEFAULT) {
+		(*out)->AddRef();
+		if (ID3D11Texture2D *old = g_atlas.exchange(*out)) old->Release();
+		g_atlas_gen.fetch_add(1);
+		slfc_log("[SLFC] vrlink's RGB atlas: %ux%u", desc->Width, desc->Height);
+	}
+	return hr;
+}
+
+// Patches CreateTexture2D in the device's vtable (shared by all devices of the D3D11 runtime).
+static void watch_device(ID3D11Device *dev, const char *how)
+{
+	void **vt = *reinterpret_cast<void ***>(dev);
+	if (vt[5] == reinterpret_cast<void *>(hook_CreateTexture2D)) return;
+	if (!g_orig_ct2d) g_orig_ct2d = reinterpret_cast<PFN_CreateTex2D>(vt[5]);
+	DWORD old = 0;
+	VirtualProtect(&vt[5], sizeof(void *), PAGE_READWRITE, &old);
+	vt[5] = reinterpret_cast<void *>(hook_CreateTexture2D);
+	VirtualProtect(&vt[5], sizeof(void *), old, &old);
+	slfc_log("[SLFC] watching vrlink's D3D11 device for its RGB atlas (%s)", how);
+}
+
+using PFN_D3D11CreateDevice = HRESULT(WINAPI *)(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL *,
+                                                UINT, UINT, ID3D11Device **, D3D_FEATURE_LEVEL *, ID3D11DeviceContext **);
+static HRESULT WINAPI hook_D3D11CreateDevice(IDXGIAdapter *adapter, D3D_DRIVER_TYPE dt, HMODULE sw, UINT flags,
+                                             const D3D_FEATURE_LEVEL *fl, UINT nfl, UINT sdk, ID3D11Device **dev,
+                                             D3D_FEATURE_LEVEL *outfl, ID3D11DeviceContext **ctx)
+{
+	auto orig = reinterpret_cast<PFN_D3D11CreateDevice>(g_orig_d3d.load());
+	if (!orig) return E_FAIL;
+	HRESULT hr = orig(adapter, dt, sw, flags, fl, nfl, sdk, dev, outfl, ctx);
+	// ID3D11Device vtable slot 5 = CreateTexture2D (IUnknown 0-2, CreateBuffer 3, CreateTexture1D 4)
+	if (SUCCEEDED(hr) && dev && *dev && !pyrowave_present()) watch_device(*dev, "from its creation");
+	return hr;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Our packed pictures (D3D11 on vrlink's device)
 // ---------------------------------------------------------------------------------------------------------------
 struct Slot {
 	ID3D11Texture2D *tex = nullptr;
@@ -149,34 +272,112 @@ struct Gpu {
 	ID3D11DeviceContext1 *ctx1 = nullptr;
 	ID3DDeviceContextState *state = nullptr;
 	ID3D11VertexShader *vs = nullptr;
-	ID3D11PixelShader *ps_y = nullptr, *ps_uv = nullptr;
+	ID3D11PixelShader *ps_c2 = nullptr, *ps_y = nullptr, *ps_uv = nullptr, *ps_y0 = nullptr, *ps_uv0 = nullptr;
 	ID3D11Buffer *cb = nullptr;
-	ID3D11Texture2D *src = nullptr;               // copy of vrlink's picture (SRV-able)
+	// fallback copy of vrlink's picture (no atlas)
+	ID3D11Texture2D *src = nullptr;
 	ID3D11ShaderResourceView *srv_y = nullptr, *srv_uv = nullptr;
-	uint32_t w = 0, h = 0, th = 0;                // vrlink's size, our height
+	// 4:2:2 chroma, W/2 x H
+	ID3D11Texture2D *c2 = nullptr;
+	ID3D11RenderTargetView *c2_rtv = nullptr;
+	ID3D11ShaderResourceView *c2_srv = nullptr;
+	// atlas view
+	ID3D11ShaderResourceView *atlas_srv = nullptr;
+	ID3D11Texture2D *atlas_tex = nullptr;
+	uint32_t atlas_w = 0, atlas_h = 0;
+	uint32_t w = 0, h = 0, ph = 0;                // vrlink's size, our height (the larger of the two modes' heights)
 	void *encoder = nullptr;                      // NVENC session our slots are registered with
 	Slot slot[8];
 	bool failed = false;
 };
 static Gpu g;
-static uint64_t g_frames = 0, g_tall = 0, g_fail = 0;
-// The last reconfigure that set the tall size: which session, for which vrlink height (pictures are only made tall
-// while the encoder is configured for it).
+static uint64_t g_frames = 0, g_packed = 0, g_fail = 0;
+// The last reconfigure we changed: which session, vrlink's height, our mode and height. Pictures are only packed
+// while the encoder is configured for exactly that.
 static void *g_cfg_encoder = nullptr;
-static uint32_t g_cfg_h = 0;
+static uint32_t g_cfg_h = 0, g_cfg_ph = 0;
+static int g_cfg_mode = -1, g_applied_mode = -1;
 static double g_ms_sum = 0, g_ms_max = 0;
 
 static const char kHlsl[] = R"(
-cbuffer C : register(b0) { uint srcH; uint3 pad; };
-Texture2D<float>  srcY  : register(t0);
-Texture2D<float2> srcUV : register(t1);
+cbuffer C : register(b0) { uint W, H, Hp, E; uint mode, ladj, pad0, pad1; };
+Texture2D<float4> atlas : register(t0);
+Texture2D<float2> c2    : register(t1);
+Texture2D<float>  srcY  : register(t2);
+Texture2D<float2> srcUV : register(t3);
+static const float3 K = float3(0.2126, 0.7152, 0.0722);
+
 float4 vs(uint id : SV_VertexID) : SV_Position
 {
     float2 p = float2((id << 1) & 2, id & 2);
     return float4(p * float2(2, -2) + float2(-1, 1), 0, 1);
 }
-float  ps_y (float4 p : SV_Position) : SV_Target { uint2 c = uint2(p.xy); return c.y < srcH ? srcY.Load(int3(c, 0)) : 0.0; }
-float2 ps_uv(float4 p : SV_Position) : SV_Target { uint2 c = uint2(p.xy); return c.y < srcH / 2 ? srcUV.Load(int3(c, 0)) : float2(0.5, 0.5); }
+
+float3 rgb(int x, int y) { return saturate(atlas.Load(int3(x, y, 0)).rgb); }
+// BT.709 full range, midpoint 0.5 (what vrlink's encode shaders do)
+float2 cbcr(float3 c) { float y = dot(c, K); return saturate(float2((c.b - y) / 1.8556, (c.r - y) / 1.5748) + 0.5); }
+float s2l(float x) { return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4); }
+float3 s2l3(float3 c) { return float3(s2l(c.r), s2l(c.g), s2l(c.b)); }
+float2 C(int i, int y) { return c2.Load(int3(clamp(i, 0, int(W / 2) - 1), y, 0)); }
+
+// 4:2:2 chroma: Steam Link's 8-tap filter (-9 -16 32 122 122 32 -16 -9)/258 on gamma-encoded RGB, horizontal only
+float2 ps_c2(float4 p : SV_Position) : SV_Target
+{
+    static const float w[8] = {-9.0, -16.0, 32.0, 122.0, 122.0, 32.0, -16.0, -9.0};
+    int i = int(p.x), y = int(p.y);
+    float3 a = 0;
+    [unroll] for (int k = 0; k < 8; k++) a += rgb(clamp(2 * i - 3 + k, 0, int(W) - 1), y) * w[k];
+    return cbcr(a / 258.0);
+}
+
+// chroma the headset rebuilds at pixel x (linear between the two nearest samples)
+float2 chroma_at(int x, int y)
+{
+    float t = (x - 0.5) * 0.5;
+    int i0 = int(floor(t));
+    return lerp(C(i0, y), C(i0 + 1, y), t - i0);
+}
+
+// Y' such that the rebuilt pixel has the source's linear luminance (Steam Link's luma adjustment, 12 steps)
+float luma_adjust(float3 c, float2 cc)
+{
+    float target = dot(s2l3(c), K), lo = 0, hi = 1, cb = cc.x - 0.5, cr = cc.y - 0.5;
+    [loop] for (int it = 0; it < 12; it++) {
+        float m = 0.5 * (lo + hi);
+        float r = m + 1.5748 * cr, b = m + 1.8556 * cb, g = (m - 0.2126 * r - 0.0722 * b) / 0.7152;
+        if (dot(s2l3(saturate(float3(r, g, b))), K) < target) lo = m; else hi = m;
+    }
+    return 0.5 * (lo + hi);
+}
+
+float ps_y(float4 p : SV_Position) : SV_Target
+{
+    int x = int(p.x), yp = int(p.y);
+    if (yp < int(H)) {
+        float3 c = rgb(x, yp);
+        return (mode == 1 && ladj != 0) ? luma_adjust(c, chroma_at(x, yp)) : dot(c, K);
+    }
+    int r = yp - int(H), hw = int(W / 2);
+    if (mode == 1) return r < int(E) ? (x < hw ? C(x, 2 * r + 1).x : C(x - hw, 2 * r + 1).y) : 0.0;
+    if (mode == 2) return r < int(H) ? cbcr(rgb(x, r)).x : 0.0;
+    return 0.0;
+}
+
+float2 ps_uv(float4 p : SV_Position) : SV_Target
+{
+    int i = int(p.x), j = int(p.y), hh = int(H / 2);
+    if (mode == 1) {
+        if (j < hh) return C(i, 2 * j);
+        int r = int(E) + (j - hh);
+        return r < hh ? C(i, 2 * r + 1) : float2(0.5, 0.5);
+    }
+    if (mode == 2) return j < int(H) ? float2(cbcr(rgb(i, j)).y, cbcr(rgb(i + int(W / 2), j)).y) : float2(0.5, 0.5);
+    return float2(0.5, 0.5);
+}
+
+// fallback: vrlink's own picture on top, black below
+float  ps_y0 (float4 p : SV_Position) : SV_Target { uint2 c = uint2(p.xy); return c.y < H ? srcY.Load(int3(c, 0)) : 0.0; }
+float2 ps_uv0(float4 p : SV_Position) : SV_Target { uint2 c = uint2(p.xy); return c.y < H / 2 ? srcUV.Load(int3(c, 0)) : float2(0.5, 0.5); }
 )";
 
 template <typename T> static void rel(T *&p) { if (p) { p->Release(); p = nullptr; } }
@@ -192,7 +393,8 @@ static void release_slots(bool unregister)
 		s = Slot{};
 	}
 	rel(g.srv_y); rel(g.srv_uv); rel(g.src);
-	g.w = g.h = g.th = 0;
+	rel(g.c2_rtv); rel(g.c2_srv); rel(g.c2);
+	g.w = g.h = g.ph = 0;
 	g.encoder = nullptr;
 }
 
@@ -212,6 +414,14 @@ static bool compile(const char *entry, const char *target, ID3DBlob **out)
 	}
 	rel(err);
 	return true;
+}
+
+static bool make_ps(const char *entry, ID3D11PixelShader **ps)
+{
+	ID3DBlob *b = nullptr;
+	bool ok = compile(entry, "ps_5_0", &b) && SUCCEEDED(g.dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, ps));
+	rel(b);
+	return ok;
 }
 
 // Device-level objects (once per vrlink device).
@@ -236,21 +446,19 @@ static bool init_device(ID3D11Device *dev)
 	ID3DBlob *b = nullptr;
 	if (!compile("vs", "vs_5_0", &b) || FAILED(dev->CreateVertexShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g.vs))) return false;
 	rel(b);
-	if (!compile("ps_y", "ps_5_0", &b) || FAILED(dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g.ps_y))) return false;
-	rel(b);
-	if (!compile("ps_uv", "ps_5_0", &b) || FAILED(dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g.ps_uv))) return false;
-	rel(b);
-	D3D11_BUFFER_DESC cd = {16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+	if (!make_ps("ps_c2", &g.ps_c2) || !make_ps("ps_y", &g.ps_y) || !make_ps("ps_uv", &g.ps_uv) || !make_ps("ps_y0", &g.ps_y0) ||
+	    !make_ps("ps_uv0", &g.ps_uv0))
+		return false;
+	D3D11_BUFFER_DESC cd = {32, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
 	if (FAILED(dev->CreateBuffer(&cd, nullptr, &g.cb))) return false;
 	slfc_log("[SLFC] D3D11 ready on vrlink's device (feature level 0x%x, context state flags 0x%x)", fl, flags);
 	return true;
 }
 
-// Size-dependent objects + NVENC registration (per encoder session and size).
-static bool init_size(void *encoder, uint32_t w, uint32_t h)
+// Size-dependent objects + NVENC registration (per encoder session, size and packed height).
+static bool init_size(void *encoder, uint32_t w, uint32_t h, uint32_t ph)
 {
-	uint32_t th = tall_height(h);
-	if (g.encoder == encoder && g.w == w && g.h == h) return true;
+	if (g.encoder == encoder && g.w == w && g.h == h && g.ph == ph) return true;
 	release_slots(g.encoder == encoder);
 	D3D11_TEXTURE2D_DESC d = {};
 	d.Width = w; d.Height = h; d.MipLevels = 1; d.ArraySize = 1; d.Format = DXGI_FORMAT_P010;
@@ -262,9 +470,16 @@ static bool init_size(void *encoder, uint32_t w, uint32_t h)
 	if (FAILED(g.dev->CreateShaderResourceView(g.src, &sd, &g.srv_y))) { slfc_log("[SLFC] luma SRV failed"); return false; }
 	sd.Format = DXGI_FORMAT_R16G16_UNORM;
 	if (FAILED(g.dev->CreateShaderResourceView(g.src, &sd, &g.srv_uv))) { slfc_log("[SLFC] chroma SRV failed"); return false; }
-	d.Height = th; d.BindFlags = D3D11_BIND_RENDER_TARGET;
+	D3D11_TEXTURE2D_DESC cd = d;
+	cd.Width = w / 2; cd.Format = DXGI_FORMAT_R16G16_UNORM; cd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+	if (FAILED(g.dev->CreateTexture2D(&cd, nullptr, &g.c2)) || FAILED(g.dev->CreateRenderTargetView(g.c2, nullptr, &g.c2_rtv)) ||
+	    FAILED(g.dev->CreateShaderResourceView(g.c2, nullptr, &g.c2_srv))) {
+		slfc_log("[SLFC] 4:2:2 chroma texture failed");
+		return false;
+	}
+	d.Height = ph; d.BindFlags = D3D11_BIND_RENDER_TARGET;
 	for (Slot &s : g.slot) {
-		if (FAILED(g.dev->CreateTexture2D(&d, nullptr, &s.tex))) { slfc_log("[SLFC] tall texture failed"); return false; }
+		if (FAILED(g.dev->CreateTexture2D(&d, nullptr, &s.tex))) { slfc_log("[SLFC] packed texture failed"); return false; }
 		D3D11_RENDER_TARGET_VIEW_DESC rd = {};
 		rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
 		rd.Format = DXGI_FORMAT_R16_UNORM;
@@ -274,21 +489,48 @@ static bool init_size(void *encoder, uint32_t w, uint32_t h)
 		NV_ENC_REGISTER_RESOURCE rr = {};
 		rr.version = NV_ENC_REGISTER_RESOURCE_VER;
 		rr.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
-		rr.width = w; rr.height = th;
+		rr.width = w; rr.height = ph;
 		rr.resourceToRegister = s.tex;
 		rr.bufferFormat = NV_ENC_BUFFER_FORMAT_YUV420_10BIT;
 		rr.bufferUsage = NV_ENC_INPUT_IMAGE;
 		NVENCSTATUS st = g_register(encoder, &rr);
-		if (st != NV_ENC_SUCCESS) { slfc_log("[SLFC] NvEncRegisterResource (our %ux%u) failed: %d", w, th, st); return false; }
+		if (st != NV_ENC_SUCCESS) { slfc_log("[SLFC] NvEncRegisterResource (our %ux%u) failed: %d", w, ph, st); return false; }
 		s.reg = rr.registeredResource;
 	}
-	g.encoder = encoder; g.w = w; g.h = h; g.th = th;
-	slfc_log("[SLFC] tall pictures ready: vrlink's %ux%u -> %ux%u (%zu slots)", w, h, w, th, sizeof(g.slot) / sizeof(g.slot[0]));
+	g.encoder = encoder; g.w = w; g.h = h; g.ph = ph;
+	slfc_log("[SLFC] packed pictures ready: vrlink's %ux%u -> %ux%u (%zu slots)", w, h, w, ph, sizeof(g.slot) / sizeof(g.slot[0]));
 	return true;
 }
 
-// Fill a slot from vrlink's picture. Runs on vrlink's encoder thread with vrlink's immediate context.
-static Slot *build(ID3D11Texture2D *vr)
+// The atlas view; false if there is no atlas covering the picture.
+static bool atlas_view(uint32_t w, uint32_t h)
+{
+	ID3D11Texture2D *a = g_atlas.load();
+	if (!a) return false;
+	if (a != g.atlas_tex) {
+		rel(g.atlas_srv);
+		g.atlas_tex = a;
+		D3D11_TEXTURE2D_DESC d;
+		a->GetDesc(&d);
+		g.atlas_w = d.Width; g.atlas_h = d.Height;
+		if (FAILED(g.dev->CreateShaderResourceView(a, nullptr, &g.atlas_srv))) { g.atlas_srv = nullptr; slfc_log("[SLFC] atlas SRV failed"); }
+	}
+	return g.atlas_srv && g.atlas_w >= w && g.atlas_h >= h;
+}
+
+static void draw(ID3D11RenderTargetView *rtv, ID3D11PixelShader *ps, uint32_t vw, uint32_t vh)
+{
+	D3D11_VIEWPORT vp = {0, 0, (float)vw, (float)vh, 0, 1};
+	g.ctx1->RSSetViewports(1, &vp);
+	g.ctx1->OMSetRenderTargets(1, &rtv, nullptr);
+	g.ctx1->PSSetShader(ps, nullptr, 0);
+	g.ctx1->Draw(3, 0);
+	ID3D11RenderTargetView *none = nullptr;
+	g.ctx1->OMSetRenderTargets(1, &none, nullptr);
+}
+
+// Fill a slot. Runs on vrlink's encoder thread with vrlink's immediate context. mode kModeCopy uses vrlink's picture.
+static Slot *build(ID3D11Texture2D *vr, int mode)
 {
 	Slot *s = nullptr;
 	for (Slot &c : g.slot) if (!c.mapped && (!s || c.used_at < s->used_at)) s = &c;
@@ -298,28 +540,29 @@ static Slot *build(ID3D11Texture2D *vr)
 	}
 	ID3DDeviceContextState *prev = nullptr;
 	g.ctx1->SwapDeviceContextState(g.state, &prev);
-	g.ctx1->CopyResource(g.src, vr);
-	uint32_t cb[4] = {g.h, 0, 0, 0};
+	uint32_t e = g.ph - g.h;
+	uint32_t cb[8] = {g.w, g.h, g.ph, e, (uint32_t)mode, (uint32_t)g_set.luma_adjust, 0, 0};
 	g.ctx1->UpdateSubresource(g.cb, 0, nullptr, cb, 0, 0);
 	g.ctx1->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 	g.ctx1->VSSetShader(g.vs, nullptr, 0);
 	g.ctx1->PSSetConstantBuffers(0, 1, &g.cb);
-	ID3D11ShaderResourceView *srvs[2] = {g.srv_y, g.srv_uv};
-	g.ctx1->PSSetShaderResources(0, 2, srvs);
-	D3D11_VIEWPORT vp = {0, 0, (float)g.w, (float)g.th, 0, 1};
-	g.ctx1->RSSetViewports(1, &vp);
-	g.ctx1->OMSetRenderTargets(1, &s->rtv_y, nullptr);
-	g.ctx1->PSSetShader(g.ps_y, nullptr, 0);
-	g.ctx1->Draw(3, 0);
-	vp.Width = (float)(g.w / 2); vp.Height = (float)(g.th / 2);
-	g.ctx1->RSSetViewports(1, &vp);
-	g.ctx1->OMSetRenderTargets(1, &s->rtv_uv, nullptr);
-	g.ctx1->PSSetShader(g.ps_uv, nullptr, 0);
-	g.ctx1->Draw(3, 0);
-	ID3D11RenderTargetView *none = nullptr;
-	g.ctx1->OMSetRenderTargets(1, &none, nullptr);
-	ID3D11ShaderResourceView *nsrv[2] = {};
-	g.ctx1->PSSetShaderResources(0, 2, nsrv);
+	if (mode == kModeCopy) {
+		g.ctx1->CopyResource(g.src, vr);
+		ID3D11ShaderResourceView *srvs[2] = {g.srv_y, g.srv_uv};
+		g.ctx1->PSSetShaderResources(2, 2, srvs);
+		draw(s->rtv_y, g.ps_y0, g.w, g.ph);
+		draw(s->rtv_uv, g.ps_uv0, g.w / 2, g.ph / 2);
+	} else {
+		g.ctx1->PSSetShaderResources(0, 1, &g.atlas_srv);
+		if (mode == kMode422) {
+			draw(g.c2_rtv, g.ps_c2, g.w / 2, g.h);
+			g.ctx1->PSSetShaderResources(1, 1, &g.c2_srv);
+		}
+		draw(s->rtv_y, g.ps_y, g.w, g.ph);
+		draw(s->rtv_uv, g.ps_uv, g.w / 2, g.ph / 2);
+	}
+	ID3D11ShaderResourceView *nsrv[4] = {};
+	g.ctx1->PSSetShaderResources(0, 4, nsrv);
 	g.ctx1->SwapDeviceContextState(prev, nullptr);
 	rel(prev);
 	NV_ENC_MAP_INPUT_RESOURCE mr = {};
@@ -335,58 +578,183 @@ static Slot *build(ID3D11Texture2D *vr)
 // ---------------------------------------------------------------------------------------------------------------
 // NVENC hooks
 // ---------------------------------------------------------------------------------------------------------------
-static uint32_t failed_w = 0, failed_h = 0;   // a size NVENC refused tall: left stock
+static uint32_t failed_w = 0, failed_h = 0;   // a size NVENC refused packed: left stock
+
+// The mode for a vrlink picture size: the setting, if the atlas covers the picture and the packed height fits.
+static int mode_for(uint32_t w, uint32_t h, uint32_t max_h)
+{
+	int m = g_set.mode;
+	if (m < 0) return -1;
+	ID3D11Texture2D *a = g_atlas.load();
+	if (!a) return -1;
+	D3D11_TEXTURE2D_DESC d;
+	a->GetDesc(&d);
+	if (d.Width < w || d.Height < h) return -1;
+	uint32_t lim = std::min(max_h ? max_h : kFrameMaxHeight, kFrameMaxHeight);
+	if (m == kMode444 && packed_height(h, kMode444) > lim) m = kMode422;
+	if (packed_height(h, m) > lim) return -1;
+	return m;
+}
 
 static NVENCSTATUS NVENCAPI hook_Reconfigure(void *encoder, NV_ENC_RECONFIGURE_PARAMS *p)
 {
 	if (!g_active.load() || g.failed || !p || p->version != NV_ENC_RECONFIGURE_PARAMS_VER)
 		return g_reconf(encoder, p);
+	settings_poll();
 	NV_ENC_RECONFIGURE_PARAMS q = *p;
 	NV_ENC_INITIALIZE_PARAMS &ip = q.reInitEncodeParams;
-	uint32_t th = tall_height(ip.encodeHeight);
-	if (ip.encodeHeight == 0 || th > ip.maxEncodeHeight || (ip.encodeWidth == failed_w && ip.encodeHeight == failed_h))
-		return g_reconf(encoder, p);
-	static uint32_t logged_h = 0;
-	if (logged_h != ip.encodeHeight) {
-		logged_h = ip.encodeHeight;
-		slfc_log("[SLFC] reconfigure %ux%u -> %ux%u (dar %ux%u)", ip.encodeWidth, ip.encodeHeight, ip.encodeWidth, th,
-		         ip.darWidth, ip.darHeight);
+	const uint32_t vh = ip.encodeHeight;
+	int mode = (vh && !(ip.encodeWidth == failed_w && vh == failed_h)) ? mode_for(ip.encodeWidth, vh, ip.maxEncodeHeight) : -1;
+	if (mode < 0) {
+		if (g_cfg_encoder == encoder && g_applied_mode >= 0) {
+			slfc_log("[SLFC] %ux%u: stock 4:2:0 picture", ip.encodeWidth, vh);
+			q.resetEncoder = 1; q.forceIDR = 1;   // back to vrlink's size
+		}
+		g_cfg_encoder = nullptr;
+		g_applied_mode = -1;
+		NVENCSTATUS r = g_reconf(encoder, &q);
+		return r;
 	}
-	if (ip.darHeight == ip.encodeHeight) ip.darHeight = th;
-	ip.encodeHeight = th;
+	uint32_t ph = packed_height(vh, mode);
+	static uint32_t logged_key = 0;
+	if (logged_key != (ip.encodeWidth << 16 ^ vh ^ (uint32_t)mode << 30)) {
+		logged_key = ip.encodeWidth << 16 ^ vh ^ (uint32_t)mode << 30;
+		slfc_log("[SLFC] reconfigure %ux%u -> %ux%u, %s", ip.encodeWidth, vh, ip.encodeWidth, ph,
+		         mode == kMode444 ? "4:4:4" : "4:2:2");
+	}
+	if (ip.darHeight == vh) ip.darHeight = ph;
+	ip.encodeHeight = ph;
 	// raise the HEVC level if vrlink's is too low for the taller picture (copy of vrlink's config, theirs untouched)
 	static NV_ENC_CONFIG cfg;
 	if (ip.encodeConfig) {
 		uint32_t lvl = ip.encodeConfig->encodeCodecConfig.hevcConfig.level;
-		if ((uint64_t)ip.encodeWidth * th > hevc_max_luma_ps(lvl)) {
+		if ((uint64_t)ip.encodeWidth * ph > hevc_max_luma_ps(lvl)) {
 			cfg = *ip.encodeConfig;
 			cfg.encodeCodecConfig.hevcConfig.level = NV_ENC_LEVEL_AUTOSELECT;
 			ip.encodeConfig = &cfg;
-			static uint32_t logged_lvl = 0;
-			if (logged_lvl != lvl + th) {
-				logged_lvl = lvl + th;
-				slfc_log("[SLFC] HEVC level %u.%u is too low for %ux%u: NVENC picks the level", lvl / 30, (lvl % 30) / 3,
-				         ip.encodeWidth, th);
-			}
 		}
 	}
+	// a layout change mid-stream: new sequence (the size changes) and a keyframe
+	if (g_cfg_encoder == encoder && (g_applied_mode != mode || g_cfg_ph != ph)) { q.resetEncoder = 1; q.forceIDR = 1; }
 	NVENCSTATUS r = g_reconf(encoder, &q);
-	if (r == NV_ENC_SUCCESS) { g_cfg_encoder = encoder; g_cfg_h = p->reInitEncodeParams.encodeHeight; }
-	if (r != NV_ENC_SUCCESS) {
-		// this size stays stock (vrlink's own reconfigure); other sizes are tried again
-		if (failed_w != ip.encodeWidth || failed_h != p->reInitEncodeParams.encodeHeight) {
-			failed_w = ip.encodeWidth; failed_h = p->reInitEncodeParams.encodeHeight;
-			slfc_log("[SLFC] reconfigure to %ux%u failed (%d: %s): stock picture at this size", ip.encodeWidth, th, r,
-			         g_lasterr ? g_lasterr(encoder) : "?");
-		}
-		g_cfg_encoder = nullptr;
-		return g_reconf(encoder, p);
+	if (r == NV_ENC_SUCCESS) {
+		g_cfg_encoder = encoder; g_cfg_h = vh; g_cfg_ph = ph; g_cfg_mode = mode; g_applied_mode = mode;
+		return r;
 	}
-	return r;
+	// this size stays stock (vrlink's own reconfigure); other sizes are tried again
+	if (failed_w != ip.encodeWidth || failed_h != vh) {
+		failed_w = ip.encodeWidth; failed_h = vh;
+		slfc_log("[SLFC] reconfigure to %ux%u failed (%d: %s): stock picture at this size", ip.encodeWidth, ph, r,
+		         g_lasterr ? g_lasterr(encoder) : "?");
+	}
+	g_cfg_encoder = nullptr;
+	g_applied_mode = -1;
+	return g_reconf(encoder, p);
+}
+
+// QP delta map for the packed picture: every row takes the value of the source pixel its contents come from, so
+// Steam Link's foveation applies to the colour planes too; colour_qp is added on the colour rows.
+static std::vector<int8_t> g_qmap;
+static bool packed_qmap(const NV_ENC_PIC_PARAMS *p, int mode, NV_ENC_PIC_PARAMS *q)
+{
+	if (!p->qpDeltaMap || !p->qpDeltaMapSize) return false;
+	for (uint32_t c : {16u, 32u, 64u}) {
+		uint32_t cw = (p->inputWidth + c - 1) / c, ch = (p->inputHeight + c - 1) / c;
+		if (cw * ch != p->qpDeltaMapSize) continue;
+		uint32_t tch = (g.ph + c - 1) / c;
+		g_qmap.assign((size_t)cw * tch, 0);
+		memcpy(g_qmap.data(), p->qpDeltaMap, p->qpDeltaMapSize);
+		for (uint32_t ry = ch; ry < tch; ++ry)
+			for (uint32_t rx = 0; rx < cw; ++rx) {
+				uint32_t py = ry * c + c / 2, px = rx * c + c / 2, sx = px, sy = 0;
+				if (py < g.h) continue;
+				uint32_t r = py - g.h;
+				if (mode == kMode444) sy = r;
+				else if (mode == kMode422) { sy = 2 * r + 1; sx = (px % (g.w / 2)) * 2; }
+				else continue;
+				sy = std::min(sy, g.h - 1); sx = std::min(sx, g.w - 1);
+				int v = p->qpDeltaMap[(sy / c) * cw + sx / c] + g_set.colour_qp;
+				g_qmap[(size_t)ry * cw + rx] = (int8_t)std::max(-51, std::min(51, v));
+			}
+		q->qpDeltaMap = g_qmap.data();
+		q->qpDeltaMapSize = (uint32_t)g_qmap.size();
+		return true;
+	}
+	return false;
+}
+
+// Once per picture size: does our luma (from the atlas) line up with vrlink's own picture? Both are copied to the CPU a
+// few frames apart from the encode (no stall: the maps are polled), compared on the top W x H. A mismatch (the atlas
+// does not hold the picture 1:1, e.g. after a mid-stream size change) switches that size to vrlink's own 4:2:0 picture.
+static struct {
+	uint32_t w = 0, h = 0, ph = 0;
+	int stage = 0;               // 0 waiting, 1 copies queued, 2 done
+	uint64_t at = 0;
+	ID3D11Texture2D *vr = nullptr, *ours = nullptr;
+	uint32_t bad_w = 0, bad_h = 0;
+} g_chk;
+
+static void check_alignment(ID3D11Texture2D *vr, Slot *s, int mode)
+{
+	if (mode == kModeCopy) return;
+	if (g_chk.w != g.w || g_chk.h != g.h || g_chk.ph != g.ph) {
+		rel(g_chk.vr); rel(g_chk.ours);
+		g_chk.w = g.w; g_chk.h = g.h; g_chk.ph = g.ph; g_chk.stage = 0; g_chk.at = g_frames;
+	}
+	if (g_chk.stage == 0 && g_frames - g_chk.at >= 120) {
+		D3D11_TEXTURE2D_DESC d = {};
+		d.Width = g.w; d.Height = g.h; d.MipLevels = 1; d.ArraySize = 1; d.Format = DXGI_FORMAT_P010;
+		d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_STAGING; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+		bool ok = SUCCEEDED(g.dev->CreateTexture2D(&d, nullptr, &g_chk.vr));
+		d.Height = g.ph;
+		ok = ok && SUCCEEDED(g.dev->CreateTexture2D(&d, nullptr, &g_chk.ours));
+		if (!ok) { g_chk.stage = 2; return; }
+		g.ctx1->CopyResource(g_chk.vr, vr);
+		g.ctx1->CopyResource(g_chk.ours, s->tex);
+		g_chk.stage = 1;
+		return;
+	}
+	if (g_chk.stage != 1) return;
+	D3D11_MAPPED_SUBRESOURCE a, b;
+	if (FAILED(g.ctx1->Map(g_chk.vr, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &a))) return;
+	if (FAILED(g.ctx1->Map(g_chk.ours, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &b))) { g.ctx1->Unmap(g_chk.vr, 0); return; }
+	double sum = 0;
+	uint64_t n = 0;
+	for (uint32_t y = 0; y < g.h; y += 2) {
+		auto ra = reinterpret_cast<const uint16_t *>(static_cast<const uint8_t *>(a.pData) + (size_t)y * a.RowPitch);
+		auto rb = reinterpret_cast<const uint16_t *>(static_cast<const uint8_t *>(b.pData) + (size_t)y * b.RowPitch);
+		for (uint32_t x = 0; x < g.w; x += 2, ++n) sum += std::abs((int)(ra[x] >> 6) - (int)(rb[x] >> 6));
+	}
+	g.ctx1->Unmap(g_chk.vr, 0);
+	g.ctx1->Unmap(g_chk.ours, 0);
+	rel(g_chk.vr); rel(g_chk.ours);
+	g_chk.stage = 2;
+	double mae = n ? sum / (double)n : 0;
+	bool bad = mae > 12.0;   // of 1023; a real offset or scale gives tens, conversion differences about 1
+	slfc_log("[SLFC] check at %ux%u: our luma vs Steam Link's differs by %.2f of 1023 on average -> %s", g.w, g.h, mae,
+	         bad ? "NOT aligned: Steam Link's own 4:2:0 picture at this size" : "aligned");
+	if (bad) { g_chk.bad_w = g.w; g_chk.bad_h = g.h; }
 }
 
 static NVENCSTATUS NVENCAPI hook_Encode(void *encoder, NV_ENC_PIC_PARAMS *p)
 {
+	// The atlas watch is normally set up when vrlink creates its device; if that happened before this driver was
+	// ready, set it up now (the atlas of the next stream will be found).
+	if (!g_orig_ct2d && g_active.load() && p && p->inputBuffer && !pyrowave_present()) {
+		void *vr = nullptr;
+		{
+			std::lock_guard<std::mutex> lk(g_mx);
+			for (auto &t : g_vrtex) if (t.mapped == p->inputBuffer) { vr = t.tex; break; }
+		}
+		if (vr) {
+			ID3D11Device *dev = nullptr;
+			static_cast<ID3D11Texture2D *>(vr)->GetDevice(&dev);
+			if (dev) {
+				watch_device(dev, "late: no full colour until the stream restarts");
+				dev->Release();
+			}
+		}
+	}
 	if (!g_active.load() || g.failed || !p || p->version != NV_ENC_PIC_PARAMS_VER || !p->inputBuffer || !p->inputHeight ||
 	    g_cfg_encoder != encoder || g_cfg_h != p->inputHeight)
 		return g_encode(encoder, p);
@@ -397,50 +765,60 @@ static NVENCSTATUS NVENCAPI hook_Encode(void *encoder, NV_ENC_PIC_PARAMS *p)
 		std::lock_guard<std::mutex> lk(g_mx);
 		for (auto &t : g_vrtex) if (t.mapped == p->inputBuffer) { vr = t.tex; break; }
 	}
+	int mode = g_cfg_mode;
 	Slot *s = nullptr;
 	if (vr && p->bufferFmt == NV_ENC_BUFFER_FORMAT_YUV420_10BIT) {
 		ID3D11Device *dev = nullptr;
 		static_cast<ID3D11Texture2D *>(vr)->GetDevice(&dev);
-		bool ok = dev && init_device(dev) && init_size(encoder, p->inputWidth, p->inputHeight);
+		bool ok = dev && init_device(dev) && init_size(encoder, p->inputWidth, p->inputHeight, g_cfg_ph);
 		if (dev) dev->Release();
-		if (ok) s = build(static_cast<ID3D11Texture2D *>(vr));
+		if (ok && !atlas_view(p->inputWidth, p->inputHeight)) {
+			static int warned;
+			if (warned++ < 3)
+				slfc_log("[SLFC] no RGB atlas for %ux%u: Steam Link's own 4:2:0 picture this frame", p->inputWidth, p->inputHeight);
+			mode = kModeCopy;
+		}
+		if (ok && g_chk.bad_w == p->inputWidth && g_chk.bad_h == p->inputHeight) mode = kModeCopy;
+		if (ok) s = build(static_cast<ID3D11Texture2D *>(vr), mode);
+		if (s) check_alignment(static_cast<ID3D11Texture2D *>(vr), s, mode);
 	}
 	if (!s) {
-		// The encoder is set to the tall size: a vrlink-sized picture would fail. Give up on this stream for good.
+		// The encoder is set to the packed size: a vrlink-sized picture would fail. Give up on this stream for good.
 		if (g_fail++ < 5)
-			slfc_log("[SLFC] could not build the tall picture (texture %s, format 0x%x); stock stream from the next "
+			slfc_log("[SLFC] could not build the packed picture (texture %s, format 0x%x); stock stream from the next "
 			         "reconfigure", vr ? "found" : "NOT found", p->bufferFmt);
 		g.failed = true;
 		return g_encode(encoder, p);
 	}
 	NV_ENC_PIC_PARAMS q = *p;
 	q.inputBuffer = s->mapped;
-	q.inputHeight = g.th;
+	q.inputHeight = g.ph;
 	q.inputPitch = 0;
-	// QP delta map (Steam Link's foveation): same rows on top, the black strip at +0.
-	static std::vector<int8_t> qmap;
-	if (p->qpDeltaMap && p->qpDeltaMapSize) {
-		for (uint32_t c : {16u, 32u, 64u}) {
-			uint32_t cw = (p->inputWidth + c - 1) / c, ch = (p->inputHeight + c - 1) / c;
-			if (cw * ch != p->qpDeltaMapSize) continue;
-			uint32_t tch = (g.th + c - 1) / c;
-			qmap.assign((size_t)cw * tch, 0);
-			memcpy(qmap.data(), p->qpDeltaMap, p->qpDeltaMapSize);
-			q.qpDeltaMap = qmap.data();
-			q.qpDeltaMapSize = (uint32_t)qmap.size();
-			break;
-		}
-		if (q.qpDeltaMap == p->qpDeltaMap) { q.qpDeltaMap = nullptr; q.qpDeltaMapSize = 0; }
-	}
+	if (!packed_qmap(p, mode, &q)) { q.qpDeltaMap = nullptr; q.qpDeltaMapSize = 0; }
+	// marker for the headset: layout and sizes
+	static uint8_t sei[28];
+	memcpy(sei, kUuid, 16);
+	sei[16] = (uint8_t)mode;
+	sei[17] = (uint8_t)g_set.luma_adjust;
+	const uint16_t f[5] = {(uint16_t)g.w, (uint16_t)g.h, (uint16_t)g.ph, (uint16_t)(g.ph - g.h), 0x5a5a};
+	memcpy(sei + 18, f, sizeof(f));
+	static std::vector<NV_ENC_SEI_PAYLOAD> seis;
+	seis.clear();
+	const NV_ENC_PIC_PARAMS_HEVC &hv = p->codecPicParams.hevcPicParams;
+	for (uint32_t i = 0; hv.seiPayloadArray && i < hv.seiPayloadArrayCnt; ++i) seis.push_back(hv.seiPayloadArray[i]);
+	seis.push_back({sizeof(sei), 5, sei});
+	q.codecPicParams.hevcPicParams.seiPayloadArray = seis.data();
+	q.codecPicParams.hevcPicParams.seiPayloadArrayCnt = (uint32_t)seis.size();
 	s->out = p->outputBitstream;
 	NVENCSTATUS r = g_encode(encoder, &q);
 	double dt = now_ms() - t0;
-	g_tall++; g_ms_sum += dt; g_ms_max = std::max(g_ms_max, dt);
+	g_packed++; g_ms_sum += dt; g_ms_max = std::max(g_ms_max, dt);
 	if (r != NV_ENC_SUCCESS && r != NV_ENC_ERR_NEED_MORE_INPUT && g_fail++ < 5)
-		slfc_log("[SLFC] EncodePicture (tall) returned %d", r);
+		slfc_log("[SLFC] EncodePicture (packed) returned %d", r);
 	if (g_frames % 1440 == 0) {
-		slfc_log("[SLFC] %llu frames, %llu tall; our part of EncodePicture avg %.3f ms max %.3f ms",
-		         (unsigned long long)g_frames, (unsigned long long)g_tall, g_ms_sum / 1440.0, g_ms_max);
+		slfc_log("[SLFC] %llu frames, %llu packed (%s); our part of EncodePicture avg %.3f ms max %.3f ms",
+		         (unsigned long long)g_frames, (unsigned long long)g_packed,
+		         mode == kMode444 ? "4:4:4" : mode == kMode422 ? "4:2:2" : "copy", g_ms_sum / 1440.0, g_ms_max);
 		g_ms_sum = 0; g_ms_max = 0;
 	}
 	return r;
@@ -482,12 +860,14 @@ static NVENCSTATUS NVENCAPI hook_Map(void *encoder, NV_ENC_MAP_INPUT_RESOURCE *m
 
 static NVENCSTATUS NVENCAPI hook_Init(void *encoder, NV_ENC_INITIALIZE_PARAMS *ip)
 {
+	settings_poll();
 	if (ip && ip->version == NV_ENC_INITIALIZE_PARAMS_VER)
 		slfc_log("[SLFC] NvEncInitializeEncoder %ux%u (max %ux%u)%s", ip->encodeWidth, ip->encodeHeight,
 		         ip->maxEncodeWidth, ip->maxEncodeHeight, g_active.load() ? "" : " - inactive");
 	g.failed = false;   // a new stream: try again
 	failed_w = failed_h = 0;
 	g_cfg_encoder = nullptr;
+	g_applied_mode = -1;
 	return g_init(encoder, ip);
 }
 
@@ -497,6 +877,7 @@ static NVENCSTATUS NVENCAPI hook_Destroy(void *encoder)
 		release_slots(true);
 		slfc_log("[SLFC] encoder destroyed: our pictures released");
 	}
+	if (g_cfg_encoder == encoder) g_cfg_encoder = nullptr;
 	{
 		std::lock_guard<std::mutex> lk(g_mx);
 		g_vrtex.clear();
@@ -540,7 +921,7 @@ static NVENCSTATUS NVENCAPI hook_CreateInstance(NV_ENCODE_API_FUNCTION_LIST *lis
 	swap_entry(list->nvEncMapInputResource, g_map, (PNVENCMAPINPUTRESOURCE)hook_Map);
 	swap_entry(list->nvEncDestroyEncoder, g_destroy, (PNVENCDESTROYENCODER)hook_Destroy);
 	g_active.store(g_init && g_reconf && g_encode && g_lock && g_register && g_map && g_unmap && g_unregister && g_destroy);
-	slfc_log("[SLFC] NVENC function list patched (%s): phase 0, tall pictures", g_active.load() ? "active" : "INCOMPLETE, inactive");
+	slfc_log("[SLFC] NVENC function list patched (%s)", g_active.load() ? "active" : "INCOMPLETE, inactive");
 	return r;
 }
 
@@ -613,7 +994,10 @@ static DWORD WINAPI scan_thread(LPVOID)
 					                     return istarts(d, "kernel32") || istarts(d, "kernelbase") ||
 					                            istarts(d, "api-ms-win-core-libraryloader");
 				                     });
-				slfc_log("[SLFC] driver_vrlink.dll found: patched imports CreateInstance=%d GetProcAddress=%d", a, b);
+				int c = patch_import(m, "D3D11CreateDevice", reinterpret_cast<FARPROC>(hook_D3D11CreateDevice), &g_orig_d3d,
+				                     [](const char *d) { return istarts(d, "d3d11"); });
+				slfc_log("[SLFC] driver_vrlink.dll found: patched imports CreateInstance=%d GetProcAddress=%d D3D11CreateDevice=%d",
+				         a, b, c);
 			}
 		}
 		Sleep(500);
@@ -634,7 +1018,7 @@ public:
 			slfc_log("[SLFC] %%TEMP%%\\slfc_off present: inactive");
 			return vr::VRInitError_None;
 		}
-		slfc_log("[SLFC] Steam Link Full Colour driver loaded (phase 0: tall-picture test)");
+		slfc_log("[SLFC] Steam Link Full Colour driver %s loaded", SLFC_VERSION);
 		if (!m_thread) m_thread = CreateThread(nullptr, 0, scan_thread, nullptr, 0, nullptr);
 		return vr::VRInitError_None;
 	}

@@ -9,11 +9,21 @@ Separate from Steam Link Pyrowave, but it reuses its pieces: the SteamVR driver 
 (PC), the installer's SteamVR lookup, and later the Frame layer's full-colour handover to vrcompositor. The two
 must not run at the same time: this driver stays inactive while Pyrowave's backend is loaded.
 
-## Phases
-0. **Tall-picture test** (now, PC only): the HEVC picture is made a third taller, with vrlink's own picture on
-   top and black below. Does the Frame still show it correctly?
-1. Packed 4:2:2 from the RGB atlas on the PC; unpacked by a Frame layer into the full-colour image.
-2. Packed 4:4:4 as an option; settings; installer polish.
+## How it works
+- **PC** (`pc/driver/slfc.cpp`, SteamVR driver "slfc"): hooks vrlink's NVENC session like Steam Link Pyrowave's
+  backend. Each picture is rebuilt from vrlink's RGB atlas into a taller P010 picture (pixel shaders in the driver's
+  own D3D11 context state) and encoded by vrlink's own NVENC session; an SEI marker carries the layout.
+  - 4:2:2: picture H*4/3 tall (rounded to 16). Chroma uses Steam Link's 8-tap filter horizontally; luma adjustment
+    for the headset's horizontal chroma reconstruction.
+  - 4:4:4: picture 2H tall (only up to a 4096-tall stream: the Frame decodes 8192 at most).
+  - The QP map is extended so Steam Link's foveation also applies to the colour planes (`colour_qp` offset).
+  - A once-per-size check compares our luma with Steam Link's; a mismatch falls back to Steam Link's own picture.
+- **Frame** (Steam Link Pyrowave Frame layer v7.26+): see that project's `frame/decoder/unpack.comp` and
+  `frame/layer/slp_emu.inc.c` ("HEVC full colour").
+
+## Status
+- Phase 0 (0.0.1/0.0.2): a taller stream displays correctly on the Frame (tested up to 960x5120).
+- 0.1.0: 4:2:2 and 4:4:4; untested on hardware. Host test of the layout (Pyrowave's `unpack_test.cpp`).
 
 ## Build
 `./build.sh` (MinGW-w64 cross-compile) -> `dist/SteamLinkFullColour-PC-<version>.zip`.
