@@ -99,6 +99,17 @@ static double now_ms()
 // Phase 0: a third more rows (what packed 4:2:2 needs), rounded up to 16.
 static uint32_t tall_height(uint32_t h) { return ((h + h / 3) + 15u) & ~15u; }
 
+// HEVC level limit on picture size (MaxLumaPs, table A.8): vrlink sets a level for its own size; a taller picture can
+// exceed it (0.0.1: 1344x7168 > level 5.x's 8,912,896 samples -> NV_ENC_ERR_INVALID_PARAM).
+static uint64_t hevc_max_luma_ps(uint32_t level)
+{
+	if (level == NV_ENC_LEVEL_AUTOSELECT) return ~0ull;
+	if (level < NV_ENC_LEVEL_HEVC_4) return 1114112;
+	if (level < NV_ENC_LEVEL_HEVC_5) return 2228224;
+	if (level < NV_ENC_LEVEL_HEVC_6) return 8912896;
+	return 35651584;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // NVENC originals
 // ---------------------------------------------------------------------------------------------------------------
@@ -112,6 +123,7 @@ static PNVENCUNREGISTERRESOURCE g_unregister;
 static PNVENCMAPINPUTRESOURCE g_map;
 static PNVENCUNMAPINPUTRESOURCE g_unmap;
 static PNVENCDESTROYENCODER g_destroy;
+static PNVENCGETLASTERROR g_lasterr;
 static std::atomic<bool> g_active{false};   // decided when the function list is patched
 
 // vrlink's input textures: registered -> mapped handle -> texture
@@ -323,6 +335,8 @@ static Slot *build(ID3D11Texture2D *vr)
 // ---------------------------------------------------------------------------------------------------------------
 // NVENC hooks
 // ---------------------------------------------------------------------------------------------------------------
+static uint32_t failed_w = 0, failed_h = 0;   // a size NVENC refused tall: left stock
+
 static NVENCSTATUS NVENCAPI hook_Reconfigure(void *encoder, NV_ENC_RECONFIGURE_PARAMS *p)
 {
 	if (!g_active.load() || g.failed || !p || p->version != NV_ENC_RECONFIGURE_PARAMS_VER)
@@ -330,7 +344,8 @@ static NVENCSTATUS NVENCAPI hook_Reconfigure(void *encoder, NV_ENC_RECONFIGURE_P
 	NV_ENC_RECONFIGURE_PARAMS q = *p;
 	NV_ENC_INITIALIZE_PARAMS &ip = q.reInitEncodeParams;
 	uint32_t th = tall_height(ip.encodeHeight);
-	if (ip.encodeHeight == 0 || th > ip.maxEncodeHeight) return g_reconf(encoder, p);
+	if (ip.encodeHeight == 0 || th > ip.maxEncodeHeight || (ip.encodeWidth == failed_w && ip.encodeHeight == failed_h))
+		return g_reconf(encoder, p);
 	static uint32_t logged_h = 0;
 	if (logged_h != ip.encodeHeight) {
 		logged_h = ip.encodeHeight;
@@ -339,11 +354,31 @@ static NVENCSTATUS NVENCAPI hook_Reconfigure(void *encoder, NV_ENC_RECONFIGURE_P
 	}
 	if (ip.darHeight == ip.encodeHeight) ip.darHeight = th;
 	ip.encodeHeight = th;
+	// raise the HEVC level if vrlink's is too low for the taller picture (copy of vrlink's config, theirs untouched)
+	static NV_ENC_CONFIG cfg;
+	if (ip.encodeConfig) {
+		uint32_t lvl = ip.encodeConfig->encodeCodecConfig.hevcConfig.level;
+		if ((uint64_t)ip.encodeWidth * th > hevc_max_luma_ps(lvl)) {
+			cfg = *ip.encodeConfig;
+			cfg.encodeCodecConfig.hevcConfig.level = NV_ENC_LEVEL_AUTOSELECT;
+			ip.encodeConfig = &cfg;
+			static uint32_t logged_lvl = 0;
+			if (logged_lvl != lvl + th) {
+				logged_lvl = lvl + th;
+				slfc_log("[SLFC] HEVC level %u.%u is too low for %ux%u: NVENC picks the level", lvl / 30, (lvl % 30) / 3,
+				         ip.encodeWidth, th);
+			}
+		}
+	}
 	NVENCSTATUS r = g_reconf(encoder, &q);
 	if (r == NV_ENC_SUCCESS) { g_cfg_encoder = encoder; g_cfg_h = p->reInitEncodeParams.encodeHeight; }
 	if (r != NV_ENC_SUCCESS) {
-		slfc_log("[SLFC] reconfigure to the tall size failed (%d): stock stream from now on", r);
-		g.failed = true;
+		// this size stays stock (vrlink's own reconfigure); other sizes are tried again
+		if (failed_w != ip.encodeWidth || failed_h != p->reInitEncodeParams.encodeHeight) {
+			failed_w = ip.encodeWidth; failed_h = p->reInitEncodeParams.encodeHeight;
+			slfc_log("[SLFC] reconfigure to %ux%u failed (%d: %s): stock picture at this size", ip.encodeWidth, th, r,
+			         g_lasterr ? g_lasterr(encoder) : "?");
+		}
 		g_cfg_encoder = nullptr;
 		return g_reconf(encoder, p);
 	}
@@ -451,6 +486,7 @@ static NVENCSTATUS NVENCAPI hook_Init(void *encoder, NV_ENC_INITIALIZE_PARAMS *i
 		slfc_log("[SLFC] NvEncInitializeEncoder %ux%u (max %ux%u)%s", ip->encodeWidth, ip->encodeHeight,
 		         ip->maxEncodeWidth, ip->maxEncodeHeight, g_active.load() ? "" : " - inactive");
 	g.failed = false;   // a new stream: try again
+	failed_w = failed_h = 0;
 	g_cfg_encoder = nullptr;
 	return g_init(encoder, ip);
 }
@@ -494,6 +530,7 @@ static NVENCSTATUS NVENCAPI hook_CreateInstance(NV_ENCODE_API_FUNCTION_LIST *lis
 		return r;
 	}
 	g_unregister = list->nvEncUnregisterResource;
+	g_lasterr = list->nvEncGetLastErrorString;
 	g_unmap = list->nvEncUnmapInputResource;
 	swap_entry(list->nvEncInitializeEncoder, g_init, (PNVENCINITIALIZEENCODER)hook_Init);
 	swap_entry(list->nvEncReconfigureEncoder, g_reconf, (PNVENCRECONFIGUREENCODER)hook_Reconfigure);
