@@ -103,7 +103,9 @@ static double now_ms()
 //   luma_adjust=1             4:2:2: Steam Link's luma adjustment for our horizontal chroma reconstruction
 //   colour_qp=0               QP offset for the packed colour planes (positive = fewer bits for colour)
 // ---------------------------------------------------------------------------------------------------------------
-enum { kModeCopy = 0, kMode422 = 1, kMode444 = 2 };
+// Layout codes (the SEI marker's mode byte). 2 was 0.1.x's 4:4:4 (Cr split into left / right halves in the chroma
+// planes); 0.2.0 sends 3, the tiled 4:4:4 (see ps_uv). Frame layer v7.32+ reads both.
+enum { kModeCopy = 0, kMode422 = 1, kMode444 = 3 };
 struct Settings { int mode = kMode422; int luma_adjust = 1; int colour_qp = 0; };
 static Settings g_set;
 
@@ -349,7 +351,7 @@ float ps_y(float4 p : SV_Position) : SV_Target
     }
     int r = yp - int(H), hw = int(W / 2);
     if (mode == 1) return r < int(E) ? (x < hw ? C(x, 2 * r + 1).x : C(x - hw, 2 * r + 1).y) : 0.0;
-    if (mode == 2) return r < int(H) ? cbcr(rgb(x, r)).x : 0.0;
+    if (mode == 3) return r < int(H) ? cbcr(rgb(x, r)).x : 0.0;
     return 0.0;
 }
 
@@ -361,7 +363,20 @@ float2 ps_uv(float4 p : SV_Position) : SV_Target
         int r = int(E) + (j - hh);
         return r < hh ? C(i, 2 * r + 1) : float2(0.5, 0.5);
     }
-    if (mode == 2) return j < int(H) ? float2(cbcr(rgb(i, j)).y, cbcr(rgb(i + int(W / 2), j)).y) : float2(0.5, 0.5);
+    // 4:4:4 (mode 3, tiled): HEVC gives a chroma sample the QP of the luma it sits on, and Steam Link's foveation QP
+    // varies across the picture. Cr is cut into 64x64 blocks; each block's four 32x32 quarters go to the chroma
+    // samples over that block: left quarters to the Cb plane, right to the Cr plane, top quarters to the planes' top
+    // half (over Y), bottom quarters to their bottom half (over Cb, which is 1:1 with the picture). Every Cr pixel is
+    // coded at its own area's QP, and each quarter stays a smooth piece of picture. (0.1.x split Cr into left / right
+    // halves: central reds were coded at the QP of pixels twice as far out, i.e. noisy reds. x265 with a foveated QP
+    // map: reds in the sharp area +1.4..5.8 dB, edges -1.5..2 dB, +2.5% size.) Needs W, H multiples of 64.
+    if (mode == 3) {
+        if (j >= int(H)) return float2(0.5, 0.5);
+        bool top = j < hh;
+        int jj = top ? j : j - hh;
+        int x = (i & ~31) * 2 + (i & 31), y = (jj & ~31) * 2 + (jj & 31) + (top ? 0 : 32);
+        return float2(cbcr(rgb(x, y)).y, cbcr(rgb(x + 32, y)).y);
+    }
     return float2(0.5, 0.5);
 }
 
@@ -598,7 +613,7 @@ static int mode_for(uint32_t w, uint32_t h, uint32_t max_h)
 	a->GetDesc(&d);
 	if (d.Width < w || d.Height < h) return -1;
 	uint32_t lim = std::min(max_h ? max_h : kFrameMaxHeight, kFrameMaxHeight);
-	if (m == kMode444 && packed_height(h, kMode444) > lim) m = kMode422;
+	if (m == kMode444 && (packed_height(h, kMode444) > lim || (w & 63) || (h & 63))) m = kMode422;   // tiles: 64x64
 	if (packed_height(h, m) > lim) return -1;
 	return m;
 }
