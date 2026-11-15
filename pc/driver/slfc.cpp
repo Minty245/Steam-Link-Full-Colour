@@ -568,7 +568,24 @@ static Slot *build(ID3D11Texture2D *vr, int mode)
 // ---------------------------------------------------------------------------------------------------------------
 // NVENC hooks
 // ---------------------------------------------------------------------------------------------------------------
-static uint32_t failed_w = 0, failed_h = 0;   // a size NVENC refused packed: left stock
+// Sizes NVENC refused packed (at reconfigure or at an encode): left stock until the encoder is destroyed.
+static struct { uint32_t w, h; } g_failed[16];
+static bool size_failed(uint32_t w, uint32_t h)
+{
+	for (auto &f : g_failed) if (f.w == w && f.h == h) return true;
+	return false;
+}
+static bool mark_failed(uint32_t w, uint32_t h)   // true the first time
+{
+	if (size_failed(w, h)) return false;
+	static unsigned next;
+	g_failed[next++ % 16] = {w, h};
+	return true;
+}
+// 0.1.2: vrlink's own reconfigure for the current size (deep copy), to go back to its picture if a packed encode fails
+static NV_ENC_RECONFIGURE_PARAMS g_vr_reconf;
+static NV_ENC_CONFIG g_vr_cfg;
+static bool g_vr_saved = false;
 
 // The mode for a vrlink picture size: the setting, if the atlas covers the picture and the packed height fits.
 static int mode_for(uint32_t w, uint32_t h, uint32_t max_h)
@@ -594,7 +611,7 @@ static NVENCSTATUS NVENCAPI hook_Reconfigure(void *encoder, NV_ENC_RECONFIGURE_P
 	NV_ENC_RECONFIGURE_PARAMS q = *p;
 	NV_ENC_INITIALIZE_PARAMS &ip = q.reInitEncodeParams;
 	const uint32_t vh = ip.encodeHeight;
-	int mode = (vh && !(ip.encodeWidth == failed_w && vh == failed_h)) ? mode_for(ip.encodeWidth, vh, ip.maxEncodeHeight) : -1;
+	int mode = (vh && !size_failed(ip.encodeWidth, vh)) ? mode_for(ip.encodeWidth, vh, ip.maxEncodeHeight) : -1;
 	if (mode < 0) {
 		if (g_cfg_encoder == encoder && g_applied_mode >= 0) {
 			slfc_log("[SLFC] %ux%u: stock 4:2:0 picture", ip.encodeWidth, vh);
@@ -604,6 +621,13 @@ static NVENCSTATUS NVENCAPI hook_Reconfigure(void *encoder, NV_ENC_RECONFIGURE_P
 		g_applied_mode = -1;
 		NVENCSTATUS r = g_reconf(encoder, &q);
 		return r;
+	}
+	g_vr_reconf = *p;
+	g_vr_saved = false;
+	if (p->reInitEncodeParams.encodeConfig) {
+		g_vr_cfg = *p->reInitEncodeParams.encodeConfig;
+		g_vr_reconf.reInitEncodeParams.encodeConfig = &g_vr_cfg;
+		g_vr_saved = true;
 	}
 	uint32_t ph = packed_height(vh, mode);
 	static uint32_t logged_key = 0;
@@ -632,8 +656,7 @@ static NVENCSTATUS NVENCAPI hook_Reconfigure(void *encoder, NV_ENC_RECONFIGURE_P
 		return r;
 	}
 	// this size stays stock (vrlink's own reconfigure); other sizes are tried again
-	if (failed_w != ip.encodeWidth || failed_h != vh) {
-		failed_w = ip.encodeWidth; failed_h = vh;
+	if (mark_failed(ip.encodeWidth, vh)) {
 		slfc_log("[SLFC] reconfigure to %ux%u failed (%d: %s): stock picture at this size", ip.encodeWidth, ph, r,
 		         g_lasterr ? g_lasterr(encoder) : "?");
 	}
@@ -803,8 +826,30 @@ static NVENCSTATUS NVENCAPI hook_Encode(void *encoder, NV_ENC_PIC_PARAMS *p)
 	NVENCSTATUS r = g_encode(encoder, &q);
 	double dt = now_ms() - t0;
 	g_packed++; g_ms_sum += dt; g_ms_max = std::max(g_ms_max, dt);
-	if (r != NV_ENC_SUCCESS && r != NV_ENC_ERR_NEED_MORE_INPUT && g_fail++ < 5)
-		slfc_log("[SLFC] EncodePicture (packed) returned %d", r);
+	if (r != NV_ENC_SUCCESS && r != NV_ENC_ERR_NEED_MORE_INPUT) {
+		// 0.1.2: NVENC took the packed size at reconfigure but refuses to encode it (0.1.0 at 1024x8192 after 704 wide:
+		// 4; Steam Link then failed to free its buffers and stopped the stream). Back to vrlink's own picture for this
+		// size, and this frame encoded as vrlink sent it, so Steam Link never sees the failure.
+		const uint32_t fw = p->inputWidth, fh = p->inputHeight;
+		mark_failed(fw, fh);
+		NVENCSTATUS rr = NV_ENC_ERR_INVALID_CALL, re = r;
+		if (g_vr_saved) {
+			NV_ENC_RECONFIGURE_PARAMS b = g_vr_reconf;
+			b.resetEncoder = 1; b.forceIDR = 1;
+			rr = g_reconf(encoder, &b);
+		}
+		g_cfg_encoder = nullptr;
+		g_applied_mode = -1;
+		if (rr == NV_ENC_SUCCESS) {
+			s->out = nullptr;
+			re = g_encode(encoder, p);
+		}
+		slfc_log("[SLFC] EncodePicture (packed %ux%u) failed (%d: %s); back to Steam Link's own picture at %ux%u: %s (%d)",
+		         g.w, g.ph, r, g_lasterr ? g_lasterr(encoder) : "?", fw, fh,
+		         rr != NV_ENC_SUCCESS ? "reconfigure failed" : re == NV_ENC_SUCCESS || re == NV_ENC_ERR_NEED_MORE_INPUT ? "ok" : "encode failed",
+		         rr != NV_ENC_SUCCESS ? rr : re);
+		return re;
+	}
 	if (g_frames % 1440 == 0) {
 		slfc_log("[SLFC] %llu frames, %llu packed (%s); our part of EncodePicture avg %.3f ms max %.3f ms",
 		         (unsigned long long)g_frames, (unsigned long long)g_packed,
@@ -855,7 +900,8 @@ static NVENCSTATUS NVENCAPI hook_Init(void *encoder, NV_ENC_INITIALIZE_PARAMS *i
 		slfc_log("[SLFC] NvEncInitializeEncoder %ux%u (max %ux%u)%s", ip->encodeWidth, ip->encodeHeight,
 		         ip->maxEncodeWidth, ip->maxEncodeHeight, g_active.load() ? "" : " - inactive");
 	g.failed = false;   // a new stream: try again
-	failed_w = failed_h = 0;
+	memset(g_failed, 0, sizeof(g_failed));
+	g_vr_saved = false;
 	g_cfg_encoder = nullptr;
 	g_applied_mode = -1;
 	return g_init(encoder, ip);
