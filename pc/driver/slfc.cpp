@@ -625,6 +625,24 @@ static const char *codec_name(const GUID &g)
 	return "other-codec";
 }
 
+// 0.2.3: vrlink's reconfigure parameters, for the log (a reconfigure that NVENC refuses with "Internal Error" at stream
+// start left the encoder unusable: "Frame N not in expected state" in vrlink and a SteamVR restart)
+static void log_reconf(const char *tag, const NV_ENC_RECONFIGURE_PARAMS *p)
+{
+	static int n;
+	if (n++ >= 40) return;
+	const NV_ENC_INITIALIZE_PARAMS &ip = p->reInitEncodeParams;
+	const NV_ENC_CONFIG *c = ip.encodeConfig;
+	slfc_log("[SLFC] %s: %ux%u (dar %ux%u, max %ux%u) %u/%u fps, async %u, ptd %u, reset %u, idr %u%s", tag, ip.encodeWidth,
+	         ip.encodeHeight, ip.darWidth, ip.darHeight, ip.maxEncodeWidth, ip.maxEncodeHeight, ip.frameRateNum,
+	         ip.frameRateDen, ip.enableEncodeAsync, ip.enablePTD, p->resetEncoder, p->forceIDR, c ? "" : ", no config");
+	if (c)
+		slfc_log("[SLFC]   rc mode %d, avg %u, max %u, vbv %u/%u, gop %u, P interval %d, level %u, idr %u, qp map %d",
+		         (int)c->rcParams.rateControlMode, c->rcParams.averageBitRate, c->rcParams.maxBitRate,
+		         c->rcParams.vbvBufferSize, c->rcParams.vbvInitialDelay, c->gopLength, c->frameIntervalP,
+		         c->encodeCodecConfig.hevcConfig.level, c->encodeCodecConfig.hevcConfig.idrPeriod, (int)c->rcParams.qpMapMode);
+}
+
 static NVENCSTATUS NVENCAPI hook_Reconfigure(void *encoder, NV_ENC_RECONFIGURE_PARAMS *p)
 {
 	if (!g_active.load() || g.failed || !p || p->version != NV_ENC_RECONFIGURE_PARAMS_VER)
@@ -683,7 +701,17 @@ static NVENCSTATUS NVENCAPI hook_Reconfigure(void *encoder, NV_ENC_RECONFIGURE_P
 	}
 	// a layout change mid-stream: new sequence (the size changes) and a keyframe
 	if (g_cfg_encoder == encoder && (g_applied_mode != mode || g_cfg_ph != ph)) { q.resetEncoder = 1; q.forceIDR = 1; }
+	const bool was_packed = g_cfg_encoder == encoder && g_applied_mode >= 0;
+	log_reconf("vrlink reconfigure", p);
 	NVENCSTATUS r = g_reconf(encoder, &q);
+	if (r != NV_ENC_SUCCESS && !(q.resetEncoder && q.forceIDR)) {
+		// 0.2.3: once more as a fresh sequence (reset + keyframe) before giving up on the packed picture
+		const char *e1 = g_lasterr ? g_lasterr(encoder) : "?";
+		slfc_log("[SLFC] packed reconfigure %ux%u refused (%d: %s); trying again with an encoder reset", ip.encodeWidth, ph, r, e1);
+		q.resetEncoder = 1; q.forceIDR = 1;
+		r = g_reconf(encoder, &q);
+		if (r == NV_ENC_SUCCESS) slfc_log("[SLFC] packed reconfigure %ux%u: ok after the reset", ip.encodeWidth, ph);
+	}
 	if (r == NV_ENC_SUCCESS) {
 		g_cfg_encoder = encoder; g_cfg_h = vh; g_cfg_ph = ph; g_cfg_mode = mode; g_applied_mode = mode;
 		return r;
@@ -695,7 +723,14 @@ static NVENCSTATUS NVENCAPI hook_Reconfigure(void *encoder, NV_ENC_RECONFIGURE_P
 	}
 	g_cfg_encoder = nullptr;
 	g_applied_mode = -1;
-	return g_reconf(encoder, p);
+	// 0.2.3: the encoder may still be at the packed size from before: back to vrlink's size as a new sequence
+	NV_ENC_RECONFIGURE_PARAMS b = *p;
+	if (was_packed) { b.resetEncoder = 1; b.forceIDR = 1; }
+	NVENCSTATUS rs = g_reconf(encoder, &b);
+	slfc_log("[SLFC] back to Steam Link's own %ux%u%s: %s (%d%s%s)", ip.encodeWidth, vh, was_packed ? " (reset)" : "",
+	         rs == NV_ENC_SUCCESS ? "ok" : "FAILED - the stream will likely stop", rs, rs == NV_ENC_SUCCESS ? "" : ": ",
+	         rs == NV_ENC_SUCCESS ? "" : (g_lasterr ? g_lasterr(encoder) : "?"));
+	return rs;
 }
 
 // QP delta map for the packed picture: every row takes the value of the source pixel its contents come from, so
@@ -802,8 +837,16 @@ static NVENCSTATUS NVENCAPI hook_Encode(void *encoder, NV_ENC_PIC_PARAMS *p)
 		}
 	}
 	if (!g_active.load() || g.failed || !p || p->version != NV_ENC_PIC_PARAMS_VER || !p->inputBuffer || !p->inputHeight ||
-	    g_cfg_encoder != encoder || g_cfg_h != p->inputHeight)
-		return g_encode(encoder, p);
+	    g_cfg_encoder != encoder || g_cfg_h != p->inputHeight) {
+		NVENCSTATUS rs = g_encode(encoder, p);
+		if (rs != NV_ENC_SUCCESS && rs != NV_ENC_ERR_NEED_MORE_INPUT) {   // 0.2.3: stock encodes that fail
+			static int n;
+			if (n++ < 10)
+				slfc_log("[SLFC] Steam Link's own encode %ux%u failed (%d: %s)", p ? p->inputWidth : 0, p ? p->inputHeight : 0, rs,
+				         g_lasterr ? g_lasterr(encoder) : "?");
+		}
+		return rs;
+	}
 	double t0 = now_ms();
 	g_frames++;
 	void *vr = nullptr;
