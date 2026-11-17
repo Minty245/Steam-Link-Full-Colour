@@ -829,10 +829,22 @@ static NVENCSTATUS NVENCAPI hook_Encode(void *encoder, NV_ENC_PIC_PARAMS *p)
 		if (s) check_alignment(static_cast<ID3D11Texture2D *>(vr), s, mode);
 	}
 	if (!s) {
-		// The encoder is set to the packed size: a vrlink-sized picture would fail. Give up on this stream for good.
+		// No packed picture (0.2.1 log: 8-bit NV12 input, format 0x1, from a stream that isn't 10-bit). The encoder is
+		// set to the packed size, so 0.2.2 puts it back to vrlink's own parameters now (reset + keyframe) and leaves
+		// the rest of this stream alone, instead of waiting for vrlink's next reconfigure.
+		NVENCSTATUS rr = NV_ENC_ERR_INVALID_CALL;
+		if (g_vr_saved) {
+			NV_ENC_RECONFIGURE_PARAMS b = g_vr_reconf;
+			b.resetEncoder = 1; b.forceIDR = 1;
+			rr = g_reconf(encoder, &b);
+		}
 		if (g_fail++ < 5)
-			slfc_log("[SLFC] could not build the packed picture (texture %s, format 0x%x); stock stream from the next "
-			         "reconfigure", vr ? "found" : "NOT found", p->bufferFmt);
+			slfc_log("[SLFC] could not build the packed picture (texture %s, %s); back to Steam Link's own picture (%s), "
+			         "stock for the rest of this stream", vr ? "found" : "NOT found",
+			         p->bufferFmt == NV_ENC_BUFFER_FORMAT_NV12 ? "8-bit NV12 input: full colour needs 10-bit" : "unexpected input format",
+			         rr == NV_ENC_SUCCESS ? "done" : "reconfigure failed");
+		g_cfg_encoder = nullptr;
+		g_applied_mode = -1;
 		g.failed = true;
 		return g_encode(encoder, p);
 	}
