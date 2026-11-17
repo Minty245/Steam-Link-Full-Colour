@@ -19,6 +19,7 @@
 #include <psapi.h>
 #include <d3d11.h>
 #include <d3d11_1.h>
+#include <d3d11_4.h>
 #include <d3dcompiler.h>
 
 #include <algorithm>
@@ -267,6 +268,7 @@ struct Gpu {
 	ID3D11Device *dev = nullptr;
 	ID3D11Device1 *dev1 = nullptr;
 	ID3D11DeviceContext1 *ctx1 = nullptr;
+	ID3D11Multithread *mt = nullptr;   // 0.2.5: the immediate context's lock (vrlink's other threads use the context too)
 	ID3DDeviceContextState *state = nullptr;
 	ID3D11VertexShader *vs = nullptr;
 	ID3D11PixelShader *ps_c2 = nullptr, *ps_y = nullptr, *ps_uv = nullptr, *ps_y0 = nullptr, *ps_uv0 = nullptr;
@@ -478,8 +480,13 @@ static bool init_device(ID3D11Device *dev)
 	ID3D11DeviceContext *ctx = nullptr;
 	dev->GetImmediateContext(&ctx);
 	HRESULT hr = ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), (void **)&g.ctx1);
+	// 0.2.5: hold the immediate context's lock while our state is swapped in, so a vrlink thread cannot issue calls on
+	// the context in the middle of our work (a keyed-mutex / NVENC "device invalid" failure at stream start pointed at it)
+	if (FAILED(ctx->QueryInterface(__uuidof(ID3D11Multithread), (void **)&g.mt))) g.mt = nullptr;
 	ctx->Release();
 	if (FAILED(hr)) return false;
+	slfc_log("[SLFC] vrlink's immediate context: multithread protection %s", !g.mt ? "unknown (no ID3D11Multithread)"
+	         : g.mt->GetMultithreadProtected() ? "on (its lock is held around our work)" : "off (its lock is still held around our work)");
 	// Our own pipeline state: SwapDeviceContextState in and out, so vrlink's bindings are left exactly as they were.
 	D3D_FEATURE_LEVEL fl = dev->GetFeatureLevel(), got;
 	UINT flags = (dev->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED)
@@ -583,6 +590,7 @@ static Slot *build(ID3D11Texture2D *vr, int mode)
 		g_unmap(g.encoder, s->mapped); s->mapped = nullptr;
 	}
 	ID3DDeviceContextState *prev = nullptr;
+	if (g.mt) g.mt->Enter();   // 0.2.5
 	g.ctx1->SwapDeviceContextState(g.state, &prev);
 	uint32_t e = g.ph - g.h;
 	uint32_t cb[8] = {g.w, g.h, g.ph, e, (uint32_t)mode, (uint32_t)g_set.luma_adjust, 0, 0};
@@ -608,6 +616,7 @@ static Slot *build(ID3D11Texture2D *vr, int mode)
 	ID3D11ShaderResourceView *nsrv[4] = {};
 	g.ctx1->PSSetShaderResources(0, 4, nsrv);
 	g.ctx1->SwapDeviceContextState(prev, nullptr);
+	if (g.mt) g.mt->Leave();   // 0.2.5
 	rel(prev);
 	NV_ENC_MAP_INPUT_RESOURCE mr = {};
 	mr.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
@@ -668,6 +677,15 @@ static const char *codec_name(const GUID &g)
 // start left the encoder unusable: "Frame N not in expected state" in vrlink and a SteamVR restart)
 // 0.2.4: vrlink reconfigures almost every frame to retune frame rate and bitrate; only the first one and those that
 // change anything else are logged (at most 200 per process).
+// 0.2.5: whether the GPU device behind vrlink's encoder was lost (driver reset / TDR) when NVENC starts failing
+static void log_device_state(const char *when)
+{
+	static int n;
+	if (n++ >= 3 || !g.dev) return;
+	HRESULT hr = g.dev->GetDeviceRemovedReason();
+	slfc_log("[SLFC] %s: vrlink's D3D11 device %s (0x%08lx)", when, hr == S_OK ? "is fine" : "was REMOVED", (unsigned long)hr);
+}
+
 static void log_reconf(const char *tag, const NV_ENC_RECONFIGURE_PARAMS *p)
 {
 	static int n;
@@ -759,6 +777,7 @@ static NVENCSTATUS NVENCAPI hook_Reconfigure(void *encoder, NV_ENC_RECONFIGURE_P
 		// 0.2.3: once more as a fresh sequence (reset + keyframe) before giving up on the packed picture
 		const char *e1 = g_lasterr ? g_lasterr(encoder) : "?";
 		slfc_log("[SLFC] packed reconfigure %ux%u refused (%d: %s); trying again with an encoder reset", ip.encodeWidth, ph, r, e1);
+		log_device_state("reconfigure refused");
 		q.resetEncoder = 1; q.forceIDR = 1;
 		r = g_reconf(encoder, &q);
 		if (r == NV_ENC_SUCCESS) slfc_log("[SLFC] packed reconfigure %ux%u: ok after the reset", ip.encodeWidth, ph);
@@ -841,15 +860,22 @@ static void check_alignment(ID3D11Texture2D *vr, Slot *s, int mode)
 		d.Height = g.ph;
 		ok = ok && SUCCEEDED(g.dev->CreateTexture2D(&d, nullptr, &g_chk.ours));
 		if (!ok) { g_chk.stage = 2; return; }
+		if (g.mt) g.mt->Enter();   // 0.2.5
 		g.ctx1->CopyResource(g_chk.vr, vr);
 		g.ctx1->CopyResource(g_chk.ours, s->tex);
+		if (g.mt) g.mt->Leave();
 		g_chk.stage = 1;
 		return;
 	}
 	if (g_chk.stage != 1) return;
 	D3D11_MAPPED_SUBRESOURCE a, b;
-	if (FAILED(g.ctx1->Map(g_chk.vr, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &a))) return;
-	if (FAILED(g.ctx1->Map(g_chk.ours, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &b))) { g.ctx1->Unmap(g_chk.vr, 0); return; }
+	if (g.mt) g.mt->Enter();   // 0.2.5
+	if (FAILED(g.ctx1->Map(g_chk.vr, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &a))) { if (g.mt) g.mt->Leave(); return; }
+	if (FAILED(g.ctx1->Map(g_chk.ours, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &b))) {
+		g.ctx1->Unmap(g_chk.vr, 0);
+		if (g.mt) g.mt->Leave();
+		return;
+	}
 	double sum = 0;
 	uint64_t n = 0;
 	for (uint32_t y = 0; y < g.h; y += 2) {
@@ -859,6 +885,7 @@ static void check_alignment(ID3D11Texture2D *vr, Slot *s, int mode)
 	}
 	g.ctx1->Unmap(g_chk.vr, 0);
 	g.ctx1->Unmap(g_chk.ours, 0);
+	if (g.mt) g.mt->Leave();
 	rel(g_chk.vr); rel(g_chk.ours);
 	g_chk.stage = 2;
 	double mae = n ? sum / (double)n : 0;
@@ -895,6 +922,7 @@ static NVENCSTATUS NVENCAPI hook_Encode(void *encoder, NV_ENC_PIC_PARAMS *p)
 			if (n++ < 10)
 				slfc_log("[SLFC] Steam Link's own encode %ux%u failed (%d: %s)", p ? p->inputWidth : 0, p ? p->inputHeight : 0, rs,
 				         g_lasterr ? g_lasterr(encoder) : "?");
+			log_device_state("encode failed");
 		}
 		return rs;
 	}
