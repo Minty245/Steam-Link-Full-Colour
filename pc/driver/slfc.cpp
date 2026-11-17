@@ -618,6 +618,13 @@ static int mode_for(uint32_t w, uint32_t h, uint32_t max_h)
 	return m;
 }
 
+static const char *codec_name(const GUID &g)
+{
+	if (!memcmp(&g, &NV_ENC_CODEC_HEVC_GUID, sizeof(GUID))) return "HEVC";
+	if (!memcmp(&g, &NV_ENC_CODEC_H264_GUID, sizeof(GUID))) return "H.264";
+	return "other-codec";
+}
+
 static NVENCSTATUS NVENCAPI hook_Reconfigure(void *encoder, NV_ENC_RECONFIGURE_PARAMS *p)
 {
 	if (!g_active.load() || g.failed || !p || p->version != NV_ENC_RECONFIGURE_PARAMS_VER)
@@ -626,6 +633,17 @@ static NVENCSTATUS NVENCAPI hook_Reconfigure(void *encoder, NV_ENC_RECONFIGURE_P
 	NV_ENC_RECONFIGURE_PARAMS q = *p;
 	NV_ENC_INITIALIZE_PARAMS &ip = q.reInitEncodeParams;
 	const uint32_t vh = ip.encodeHeight;
+	// 0.2.1: only HEVC streams are packed (the layout, level and marker are HEVC's). H.264 (qaLink's H.264 mode, for
+	// one) and anything else go to Steam Link untouched.
+	const bool hevc = !memcmp(&ip.encodeGUID, &NV_ENC_CODEC_HEVC_GUID, sizeof(GUID));
+	if (!hevc) {
+		static int told;
+		if (told++ < 3) slfc_log("[SLFC] %ux%u %s stream: left as it is (full colour is HEVC only)", ip.encodeWidth, vh,
+		                         codec_name(ip.encodeGUID));
+		g_cfg_encoder = nullptr;
+		g_applied_mode = -1;
+		return g_reconf(encoder, p);
+	}
 	int mode = (vh && !size_failed(ip.encodeWidth, vh)) ? mode_for(ip.encodeWidth, vh, ip.maxEncodeHeight) : -1;
 	if (mode < 0) {
 		if (g_cfg_encoder == encoder && g_applied_mode >= 0) {
@@ -912,8 +930,8 @@ static NVENCSTATUS NVENCAPI hook_Init(void *encoder, NV_ENC_INITIALIZE_PARAMS *i
 {
 	settings_poll();
 	if (ip && ip->version == NV_ENC_INITIALIZE_PARAMS_VER)
-		slfc_log("[SLFC] NvEncInitializeEncoder %ux%u (max %ux%u)%s", ip->encodeWidth, ip->encodeHeight,
-		         ip->maxEncodeWidth, ip->maxEncodeHeight, g_active.load() ? "" : " - inactive");
+		slfc_log("[SLFC] NvEncInitializeEncoder %s %ux%u (max %ux%u)%s", codec_name(ip->encodeGUID), ip->encodeWidth,
+		         ip->encodeHeight, ip->maxEncodeWidth, ip->maxEncodeHeight, g_active.load() ? "" : " - inactive");
 	g.failed = false;   // a new stream: try again
 	memset(g_failed, 0, sizeof(g_failed));
 	g_vr_saved = false;
