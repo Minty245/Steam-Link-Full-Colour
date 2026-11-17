@@ -29,9 +29,11 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "nvEncodeAPI.h"
@@ -219,6 +221,8 @@ static HRESULT STDMETHODCALLTYPE hook_CreateTexture2D(ID3D11Device *d, const D3D
 	return hr;
 }
 
+static void precompile_shaders();   // 0.2.4
+
 // Patches CreateTexture2D in the device's vtable (shared by all devices of the D3D11 runtime).
 static void watch_device(ID3D11Device *dev, const char *how)
 {
@@ -230,6 +234,7 @@ static void watch_device(ID3D11Device *dev, const char *how)
 	vt[5] = reinterpret_cast<void *>(hook_CreateTexture2D);
 	VirtualProtect(&vt[5], sizeof(void *), old, &old);
 	slfc_log("[SLFC] watching vrlink's D3D11 device for its RGB atlas (%s)", how);
+	precompile_shaders();   // 0.2.4
 }
 
 using PFN_D3D11CreateDevice = HRESULT(WINAPI *)(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL *,
@@ -403,7 +408,41 @@ static void release_slots(bool unregister)
 	g.encoder = nullptr;
 }
 
+static bool compile_now(const char *entry, const char *target, ID3DBlob **out);
+
+// 0.2.4: the shaders are compiled in the background as soon as vrlink's device is seen, not on the stream's first
+// frame (that compile was most of a ~110 ms stall at stream start, while vrlink waited on its first encode)
+static std::mutex g_sh_mx;
+static std::map<std::string, ID3DBlob *> g_sh_cache;
+static std::atomic<bool> g_sh_started{false};
+static void precompile_shaders()
+{
+	if (g_sh_started.exchange(true)) return;
+	std::thread([] {
+		double t0 = now_ms();
+		static const char *const ents[][2] = {{"vs", "vs_5_0"}, {"ps_c2", "ps_5_0"}, {"ps_y", "ps_5_0"},
+		                                      {"ps_uv", "ps_5_0"}, {"ps_y0", "ps_5_0"}, {"ps_uv0", "ps_5_0"}};
+		for (auto &e : ents) {
+			ID3DBlob *b = nullptr;
+			if (!compile_now(e[0], e[1], &b)) continue;
+			std::lock_guard<std::mutex> lk(g_sh_mx);
+			if (!g_sh_cache.count(e[0])) g_sh_cache[e[0]] = b; else rel(b);
+		}
+		slfc_log("[SLFC] shaders compiled ahead of the stream (%.0f ms)", now_ms() - t0);
+	}).detach();
+}
+
 static bool compile(const char *entry, const char *target, ID3DBlob **out)
+{
+	{
+		std::lock_guard<std::mutex> lk(g_sh_mx);
+		auto it = g_sh_cache.find(entry);
+		if (it != g_sh_cache.end()) { it->second->AddRef(); *out = it->second; return true; }
+	}
+	return compile_now(entry, target, out);
+}
+
+static bool compile_now(const char *entry, const char *target, ID3DBlob **out)
 {
 	static HMODULE dc = LoadLibraryW(L"d3dcompiler_47.dll");
 	if (!dc) return false;
@@ -627,12 +666,24 @@ static const char *codec_name(const GUID &g)
 
 // 0.2.3: vrlink's reconfigure parameters, for the log (a reconfigure that NVENC refuses with "Internal Error" at stream
 // start left the encoder unusable: "Frame N not in expected state" in vrlink and a SteamVR restart)
+// 0.2.4: vrlink reconfigures almost every frame to retune frame rate and bitrate; only the first one and those that
+// change anything else are logged (at most 200 per process).
 static void log_reconf(const char *tag, const NV_ENC_RECONFIGURE_PARAMS *p)
 {
 	static int n;
-	if (n++ >= 40) return;
+	static uint64_t last_key[3] = {~0ull, ~0ull, ~0ull};
 	const NV_ENC_INITIALIZE_PARAMS &ip = p->reInitEncodeParams;
 	const NV_ENC_CONFIG *c = ip.encodeConfig;
+	const uint64_t key[3] = {
+	    (uint64_t)ip.encodeWidth << 48 ^ (uint64_t)ip.encodeHeight << 32 ^ (uint64_t)ip.darWidth << 16 ^ ip.darHeight,
+	    (uint64_t)ip.maxEncodeWidth << 40 ^ (uint64_t)ip.maxEncodeHeight << 16 ^ ip.enableEncodeAsync << 3 ^ ip.enablePTD << 2 ^
+	        p->resetEncoder << 1 ^ p->forceIDR,
+	    c ? ((uint64_t)c->rcParams.rateControlMode << 56 ^ (uint64_t)c->gopLength << 24 ^ (uint64_t)(uint32_t)c->frameIntervalP << 16 ^
+	         (uint64_t)c->encodeCodecConfig.hevcConfig.level << 8 ^ (uint64_t)c->rcParams.qpMapMode)
+	      : 0};
+	if (!memcmp(key, last_key, sizeof(key))) return;
+	memcpy(last_key, key, sizeof(key));
+	if (n++ >= 200) return;
 	slfc_log("[SLFC] %s: %ux%u (dar %ux%u, max %ux%u) %u/%u fps, async %u, ptd %u, reset %u, idr %u%s", tag, ip.encodeWidth,
 	         ip.encodeHeight, ip.darWidth, ip.darHeight, ip.maxEncodeWidth, ip.maxEncodeHeight, ip.frameRateNum,
 	         ip.frameRateDen, ip.enableEncodeAsync, ip.enablePTD, p->resetEncoder, p->forceIDR, c ? "" : ", no config");
@@ -859,7 +910,12 @@ static NVENCSTATUS NVENCAPI hook_Encode(void *encoder, NV_ENC_PIC_PARAMS *p)
 	if (vr && p->bufferFmt == NV_ENC_BUFFER_FORMAT_YUV420_10BIT) {
 		ID3D11Device *dev = nullptr;
 		static_cast<ID3D11Texture2D *>(vr)->GetDevice(&dev);
-		bool ok = dev && init_device(dev) && init_size(encoder, p->inputWidth, p->inputHeight, g_cfg_ph);
+		const bool first = !g.state || g.encoder != encoder || g.ph != g_cfg_ph;   // 0.2.4: time the setup
+		const double ts = now_ms();
+		bool ok = dev && init_device(dev);
+		const double td = now_ms();
+		ok = ok && init_size(encoder, p->inputWidth, p->inputHeight, g_cfg_ph);
+		if (first) slfc_log("[SLFC] setup on the first packed frame: device %.1f ms, pictures %.1f ms", td - ts, now_ms() - td);
 		if (dev) dev->Release();
 		if (ok && !atlas_view(p->inputWidth, p->inputHeight)) {
 			static int warned;
