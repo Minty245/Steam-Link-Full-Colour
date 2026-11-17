@@ -1,33 +1,101 @@
 # Steam Link Full Colour
 
-Full-colour HEVC for Steam Link VR on the Steam Frame. The Frame's hardware decoder only decodes 4:2:0 HEVC
-(probe: Steam Link Pyrowave's `frame/tools/hevc_probe`, 2026-11-15), so the extra colour samples travel inside a
-taller 4:2:0 picture: about 1/3 taller for 4:2:2, twice as tall for 4:4:4. A layer on the headset rebuilds the
-full-colour picture for vrcompositor.
+Full-colour HEVC for Steam Link VR on the **Steam Frame**: colour at full resolution (4:4:4) or half resolution
+(4:2:2) instead of the usual quarter (4:2:0). Red text, coloured UI and fine saturated detail stay sharp instead of
+bleeding.
 
-Separate from Steam Link Pyrowave, but it reuses its pieces: the SteamVR driver shim and NVENC hooking
-(PC), the installer's SteamVR lookup, and later the Frame layer's full-colour handover to vrcompositor. The two
-must not run at the same time: this driver stays inactive while Pyrowave's backend is loaded.
+The Frame's hardware video decoder only handles 4:2:0 HEVC, so the extra colour travels inside a taller 4:2:0 picture
+(about a third taller for 4:2:2, twice as tall for 4:4:4). The headset part rebuilds the full-colour picture before
+SteamVR's compositor shows it. Steam Link keeps doing everything else as usual: its foveation, eye tracking,
+networking, pacing and bitrate setting. It is still HEVC, encoded by Steam Link's own NVENC session.
+
+**What you get**
+
+- 4:4:4 or 4:2:2 colour from Steam Link's HEVC stream, switchable live.
+- Colour handled the way Steam Link handles it: its colour filter and luma adjustment, so thin coloured detail keeps
+  its brightness.
+- Steam Link's foveation applied to the colour too (the bits still go where you look).
+- A 64x64 tiled 4:4:4 layout, so each area's colour is coded at that area's own quality.
+
+**Costs** (measured in Elite Dangerous, Steam Frame at 144 Hz)
+
+- Latency: about 0.5 to 3 ms more than stock HEVC, nearly all in decoding the taller picture on the Frame.
+- Battery: the headset rebuilds each picture on its GPU, about 12-13 W against 9-10 W for stock HEVC.
+- The taller picture needs more bits for the same detail; a higher Steam Link bandwidth target helps.
+
+## Requirements
+
+- Windows 10 or 11 PC with an **NVIDIA** GPU (Steam Link encodes with NVENC; this hooks that encoder).
+- SteamVR with Steam Link, and a Steam Frame.
+- On the Frame: the **[Steam Link Pyrowave](https://github.com/Minty245/Pyrowave-Steam-Link)** Frame package, version
+  1.1.0 or newer, installed with full colour enabled. Its headset layer does the rebuilding for both projects. You do
+  not need to use the Pyrowave codec itself.
+
+## Install
+
+**Frame:** install the Steam Link Pyrowave Frame package with full colour (`./install.sh --full-colour`, or answer
+"y" in its `Install-Frame.cmd`), then reboot the Frame.
+
+**PC:** download `SteamLinkFullColour-PC-<version>.zip` from the release page and extract it.
+
+1. Close SteamVR.
+2. If Steam Link Pyrowave's PC part is installed, turn it off: both hook the same encoder, and this driver stays
+   inactive while Pyrowave's is loaded. Create an empty file `%TEMP%\slp_driver_disabled` (delete it to turn
+   Pyrowave back on).
+3. Double-click `Install.cmd`. It installs to `%LOCALAPPDATA%\Programs\SteamLinkFullColour` (no administrator
+   rights) and registers the SteamVR driver.
+4. Start SteamVR and stream to the Frame as usual.
+
+## Settings
+
+Copy `settings.example.txt` to `%LOCALAPPDATA%\SteamLinkFullColour\settings.txt`. Changes apply within a second.
+
+- `mode`: `422` (default), `444`, or `off` (Steam Link's own 4:2:0 stream). 4:4:4 needs a stream whose width and
+  height are multiples of 64, with the doubled height at most 8192 (the Frame's decoder limit); otherwise
+  that stream uses 4:2:2.
+- `luma_adjust`: `1` (default) keeps the brightness of thin coloured detail exact in 4:2:2.
+- `colour_qp`: a quality offset for the colour; positive spends fewer bits on colour, negative more.
+
+## Uninstall
+
+`Uninstall.cmd` in the extracted package. To switch it off without uninstalling, create an empty file
+`%TEMP%\slfc_off` (read when SteamVR starts).
+
+## Troubleshooting
+
+- **Logs:** PC `%LOCALAPPDATA%\SteamLinkFullColour\logs\slfc.log`; headset `/tmp/slp_layer/` ("HEVC FULL COLOUR"
+  lines).
+- **Scrambled or striped picture:** the Frame part is missing, too old, or full colour is not enabled on the
+  headset. Set `mode=off` until it is.
+- **Steam Link stops with "Frame N not in expected state":** a rare failure at stream start, seen when SteamVR, the
+  stream and a game all start at once. Restart SteamVR. If it happens with a recent version, please open an issue
+  with `slfc.log` and the time it happened.
+- Other tools that hook Steam Link's encoder can conflict with this one.
 
 ## How it works
-- **PC** (`pc/driver/slfc.cpp`, SteamVR driver "slfc"): hooks vrlink's NVENC session like Steam Link Pyrowave's
-  backend. Each picture is rebuilt from vrlink's RGB atlas into a taller P010 picture (pixel shaders in the driver's
-  own D3D11 context state) and encoded by vrlink's own NVENC session; an SEI marker carries the layout.
-  - 4:2:2: picture H*4/3 tall (rounded to 16). Chroma uses Steam Link's 8-tap filter horizontally; luma adjustment
-    for the headset's horizontal chroma reconstruction.
-  - 4:4:4: picture 2H tall (only up to a 4096-tall stream: the Frame decodes 8192 at most).
-  - The QP map is extended so Steam Link's foveation also applies to the colour planes (`colour_qp` offset).
-  - A once-per-size check compares our luma with Steam Link's; a mismatch falls back to Steam Link's own picture.
-- **Frame** (Steam Link Pyrowave Frame layer v7.26+): see that project's `frame/decoder/unpack.comp` and
-  `frame/layer/slp_emu.inc.c` ("HEVC full colour").
 
-## Status
-- Phase 0 (0.0.1/0.0.2): a taller stream displays correctly on the Frame (tested up to 960x5120).
-- 0.1.0: 4:2:2 and 4:4:4; untested on hardware. Host test of the layout (Pyrowave's `unpack_test.cpp`).
+- **PC** (`pc/driver/slfc.cpp`): a SteamVR driver that hooks Steam Link's NVENC calls. For each frame it rebuilds the
+  picture from Steam Link's RGB view atlas into a taller 10-bit picture with D3D11 pixel shaders, using Steam Link's
+  own colour conversion, and encodes it with Steam Link's NVENC session. A small SEI marker in the stream carries the
+  layout. The QP map is extended so foveation covers the colour planes. A one-time check compares its brightness
+  with Steam Link's own picture and falls back to Steam Link's picture if they disagree. Codecs other than HEVC, and
+  sizes the encoder refuses, pass through untouched.
+- **Frame:** Steam Link Pyrowave's headset layer sees the marker, rebuilds a 10-bit full-colour image from each
+  decoded picture on the GPU and hands it to vrcompositor in place of the 4:2:0 picture (`frame/decoder/unpack.comp`
+  and `frame/layer/slp_emu.inc.c` in that project).
 
-## Build
-`./build.sh` (MinGW-w64 cross-compile) -> `dist/SteamLinkFullColour-PC-<version>.zip`.
+## Building
 
-## Licences
-MIT. `pc/third_party/nvenc/nvEncodeAPI.h`: NVIDIA (MIT-style, see header). `pc/third_party/openvr`: Valve
-(BSD-3, OPENVR_LICENSE.txt).
+From Linux with MinGW-w64: `./build.sh` produces `dist/SteamLinkFullColour-PC-<version>.zip`.
+
+## AI disclosure
+
+This project was built with substantial help from AI: much of the code, the tools and the documentation were written
+with Anthropic's Claude, directed by the author, who tested every build on the hardware and reviewed what went in.
+Report problems through the issue tracker like any other bug.
+
+## Credits and licence
+
+MIT licensed (see `LICENSE`). `pc/third_party/nvenc/nvEncodeAPI.h` is NVIDIA's NVENC API header (MIT-style licence,
+see the header) from FFmpeg's nv-codec-headers; `pc/third_party/openvr` is Valve's OpenVR driver header (BSD-3, see
+`OPENVR_LICENSE.txt`). Not affiliated with Valve or NVIDIA.

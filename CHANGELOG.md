@@ -1,0 +1,13 @@
+# Changelog
+
+- **0.2.5**: hold vrlink's immediate-context lock around our D3D11 work; log device loss
+- **0.2.4**: shaders compiled before the stream; quieter reconfigure log
+- **0.2.3**: recover from a refused packed reconfigure; log vrlink's reconfigures
+- **0.2.2**: when packing isn't possible, the encoder goes back to Steam Link's size at once
+- **0.2.1**: full colour only on HEVC streams; H.264 and other codecs pass through
+- **0.2.0**: tiled 4:4:4 (layout 3) so reds get their own area's quality
+- **0.1.2**: a refused packed encode goes back to Steam Link's own picture
+- **0.1.1**: NVENC picks the HEVC level for every packed picture
+- **0.1.0**: packed 4:2:2 and 4:4:4 from vrlink's RGB atlas
+- **0.0.2**: raise the HEVC level for tall pictures; refuse per size, not per stream
+- **0.0.1** (phase 0): tall-picture test driver
