@@ -20,7 +20,8 @@ networking, pacing and bitrate setting. It is still HEVC, encoded by Steam Link'
 **Costs** (measured in Elite Dangerous, Steam Frame at 144 Hz)
 
 - Latency: about 0.5 to 3 ms more than stock HEVC, nearly all in decoding the taller picture on the Frame.
-- Battery: the headset rebuilds each picture on its GPU, about 12-13 W against 9-10 W for stock HEVC.
+- Battery: the headset rebuilds each picture on its GPU, which uses some extra power (early estimate: under 1 W
+  more than stock HEVC on the same network link; full measurements to follow).
 - The taller picture needs more bits for the same detail; a higher Steam Link bandwidth target helps.
 
 ## Requirements

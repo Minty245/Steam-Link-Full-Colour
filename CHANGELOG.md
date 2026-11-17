@@ -1,5 +1,7 @@
 # Changelog
 
+- **0.3.0** (2026-11-17): first public release. Needs the Steam Link Pyrowave 1.1.0 Frame package with full colour
+  on the headset.
 - **0.2.5**: hold vrlink's immediate-context lock around our D3D11 work; log device loss
 - **0.2.4**: shaders compiled before the stream; quieter reconfigure log
 - **0.2.3**: recover from a refused packed reconfigure; log vrlink's reconfigures
