@@ -1,5 +1,7 @@
 # Changelog
 
+- **0.4.0** (unreleased): `mode=444f`: 4:4:4 only in the gaze insets, Steam Link's own 4:2:0 in the wide views; the
+  picture 1.5x tall instead of 2x (layout code 4). Needs the Steam Link Pyrowave Frame package 1.2.0 or newer.
 - **0.3.0** (2026-11-17): first public release. Needs the Steam Link Pyrowave 1.1.0 Frame package with full colour
   on the headset.
 - **0.2.5**: hold vrlink's immediate-context lock around our D3D11 work; log device loss

@@ -102,13 +102,18 @@ static double now_ms()
 
 // ---------------------------------------------------------------------------------------------------------------
 // Settings: %LOCALAPPDATA%\SteamLinkFullColour\settings.txt, re-read about once a second
-//   mode=422 | 444 | off      colour layout (default 422)
+//   mode=422 | 444 | 444f | off   colour layout (default 422); 444f = 4:4:4 in the gaze insets only (0.4.0)
 //   luma_adjust=1             4:2:2: Steam Link's luma adjustment for our horizontal chroma reconstruction
 //   colour_qp=0               QP offset for the packed colour planes (positive = fewer bits for colour)
 // ---------------------------------------------------------------------------------------------------------------
 // Layout codes (the SEI marker's mode byte). 2 was 0.1.x's 4:4:4 (Cr split into left / right halves in the chroma
-// planes); 0.2.0 sends 3, the tiled 4:4:4 (see ps_uv). Frame layer v7.32+ reads both.
-enum { kModeCopy = 0, kMode422 = 1, kMode444 = 3 };
+// planes); 0.2.0 sends 3, the tiled 4:4:4 (see ps_uv). Frame layer v7.32+ reads both. 0.4.0 adds 4: 4:4:4 in the
+// gaze insets only, the wide views as Steam Link's own 4:2:0 (Frame layer v7.34+, Pyrowave Frame package 1.2.0+).
+enum { kModeCopy = 0, kMode422 = 1, kMode444 = 3, kMode444f = 4 };
+static const char *mode_name(int m)
+{
+	return m == kMode444f ? "4:4:4 in the insets" : m == kMode444 ? "4:4:4" : m == kMode422 ? "4:2:2" : m == kModeCopy ? "copy" : "off";
+}
 struct Settings { int mode = kMode422; int luma_adjust = 1; int colour_qp = 0; };
 static Settings g_set;
 
@@ -141,7 +146,9 @@ static void settings_poll()
 			while (*k == ' ' || *k == '\t') k++;
 			for (char *e = eq - 1; e >= k && (*e == ' ' || *e == '\t'); --e) *e = 0;
 			while (*v == ' ' || *v == '\t') v++;
-			if (!strcmp(k, "mode")) s.mode = !strncmp(v, "444", 3) ? kMode444 : !strncmp(v, "off", 3) ? -1 : kMode422;
+			if (!strcmp(k, "mode"))
+				s.mode = !strncmp(v, "444f", 4) || !strncmp(v, "444F", 4) ? kMode444f : !strncmp(v, "444", 3) ? kMode444
+				       : !strncmp(v, "off", 3) ? -1 : kMode422;
 			else if (!strcmp(k, "luma_adjust")) s.luma_adjust = atoi(v) != 0;
 			else if (!strcmp(k, "colour_qp") || !strcmp(k, "color_qp")) s.colour_qp = std::max(-10, std::min(20, atoi(v)));
 		}
@@ -149,7 +156,7 @@ static void settings_poll()
 	}
 	g_set = s;
 	slfc_log("[SLFC] settings%s: mode %s, luma adjustment %s, colour QP offset %+d", has ? "" : " (no settings.txt: defaults)",
-	         s.mode == kMode444 ? "4:4:4" : s.mode == kMode422 ? "4:2:2" : "off (stock 4:2:0)", s.luma_adjust ? "on" : "off",
+	         s.mode < 0 ? "off (stock 4:2:0)" : mode_name(s.mode), s.luma_adjust ? "on" : "off",
 	         s.colour_qp);
 }
 
@@ -160,6 +167,10 @@ static void settings_poll()
 //     O rows 0..E-1 in the luma strip (rows H..H+E-1), O rows E..H/2-1 in the chroma planes below the top
 //     (Cb rows -> Cb plane, Cr rows -> Cr plane, from chroma row H/2).
 //   4:4:4 (Hp = 2H): luma top = Y', luma bottom = Cb (W x H), Cb plane = Cr's left half, Cr plane = Cr's right half.
+//   4:4:4 in the insets (mode 4, Hp = 1.5H, needs H = 4W): the atlas is four W x W views; tiles 0 / 2 are the gaze
+//     insets, 1 / 3 the wide views. Wide views: Steam Link's own Y' and 4:2:0 chroma. Each inset k (tile 2k) is
+//     mode 3 on its own: its Cb in the luma strip (rows H + kW), Cr in 32x32 quarters in the chroma planes: top
+//     quarters over the inset (chroma rows from tW/2), bottom quarters over its Cb block (chroma rows 2W + kW/2).
 //   copy (fallback, no atlas): vrlink's own 4:2:0 picture on top, black below.
 // 4:2:2 chroma sample i of a row sits between pixels 2i and 2i+1; the headset rebuilds a pixel's chroma linearly from
 // the two nearest samples (3/4, 1/4), which the luma adjustment assumes.
@@ -167,6 +178,7 @@ static void settings_poll()
 static uint32_t packed_height(uint32_t h, int mode)
 {
 	if (mode == kMode444) return 2 * h;
+	if (mode == kMode444f) return h + h / 2;
 	return ((h + h / 3) + 15u) & ~15u;
 }
 
@@ -353,12 +365,15 @@ float ps_y(float4 p : SV_Position) : SV_Target
 {
     int x = int(p.x), yp = int(p.y);
     if (yp < int(H)) {
+        if (mode == 4 && ((yp / int(W)) & 1)) return srcY.Load(int3(x, yp, 0));   // wide view: Steam Link's Y'
         float3 c = rgb(x, yp);
         return (mode == 1 && ladj != 0) ? luma_adjust(c, chroma_at(x, yp)) : dot(c, K);
     }
     int r = yp - int(H), hw = int(W / 2);
     if (mode == 1) return r < int(E) ? (x < hw ? C(x, 2 * r + 1).x : C(x - hw, 2 * r + 1).y) : 0.0;
     if (mode == 3) return r < int(H) ? cbcr(rgb(x, r)).x : 0.0;
+    // mode 4: the strip holds inset k's Cb at rows kW..kW+W-1 (inset k = tile 2k, picture rows 2kW..)
+    if (mode == 4) return r < 2 * int(W) ? cbcr(rgb(x, (r / int(W)) * 2 * int(W) + r % int(W))).x : 0.0;
     return 0.0;
 }
 
@@ -382,6 +397,21 @@ float2 ps_uv(float4 p : SV_Position) : SV_Target
         bool top = j < hh;
         int jj = top ? j : j - hh;
         int x = (i & ~31) * 2 + (i & 31), y = (jj & ~31) * 2 + (jj & 31) + (top ? 0 : 32);
+        return float2(cbcr(rgb(x, y)).y, cbcr(rgb(x + 32, y)).y);
+    }
+    // 4:4:4 in the gaze insets (mode 4): chroma rows 0..2W-1 lie over the picture (W/2 rows per view), 2W..3W-1 over
+    // the insets' Cb blocks (W/2 rows per inset).
+    if (mode == 4) {
+        int hw = int(W / 2), x = (i & ~31) * 2 + (i & 31);
+        if (j < 2 * int(W)) {
+            int t = j / hw, jj = j - t * hw;
+            if (t & 1) return srcUV.Load(int3(i, j, 0));   // wide view: Steam Link's chroma
+            int y = t * int(W) + (jj & ~31) * 2 + (jj & 31);
+            return float2(cbcr(rgb(x, y)).y, cbcr(rgb(x + 32, y)).y);
+        }
+        int q = j - 2 * int(W), k = q / hw, jj = q - k * hw;
+        if (k > 1) return float2(0.5, 0.5);
+        int y = 2 * k * int(W) + (jj & ~31) * 2 + (jj & 31) + 32;
         return float2(cbcr(rgb(x, y)).y, cbcr(rgb(x + 32, y)).y);
     }
     return float2(0.5, 0.5);
@@ -606,6 +636,11 @@ static Slot *build(ID3D11Texture2D *vr, int mode)
 		draw(s->rtv_uv, g.ps_uv0, g.w / 2, g.ph / 2);
 	} else {
 		g.ctx1->PSSetShaderResources(0, 1, &g.atlas_srv);
+		if (mode == kMode444f) {   // the wide views are Steam Link's own picture
+			g.ctx1->CopyResource(g.src, vr);
+			ID3D11ShaderResourceView *srvs[2] = {g.srv_y, g.srv_uv};
+			g.ctx1->PSSetShaderResources(2, 2, srvs);
+		}
 		if (mode == kMode422) {
 			draw(g.c2_rtv, g.ps_c2, g.w / 2, g.h);
 			g.ctx1->PSSetShaderResources(1, 1, &g.c2_srv);
@@ -661,6 +696,7 @@ static int mode_for(uint32_t w, uint32_t h, uint32_t max_h)
 	a->GetDesc(&d);
 	if (d.Width < w || d.Height < h) return -1;
 	uint32_t lim = std::min(max_h ? max_h : kFrameMaxHeight, kFrameMaxHeight);
+	if (m == kMode444f && (h != 4 * w || (w & 63) || packed_height(h, kMode444f) > lim)) m = kMode444;   // four square views
 	if (m == kMode444 && (packed_height(h, kMode444) > lim || (w & 63) || (h & 63))) m = kMode422;   // tiles: 64x64
 	if (packed_height(h, m) > lim) return -1;
 	return m;
@@ -753,8 +789,7 @@ static NVENCSTATUS NVENCAPI hook_Reconfigure(void *encoder, NV_ENC_RECONFIGURE_P
 	static uint32_t logged_key = 0;
 	if (logged_key != (ip.encodeWidth << 16 ^ vh ^ (uint32_t)mode << 30)) {
 		logged_key = ip.encodeWidth << 16 ^ vh ^ (uint32_t)mode << 30;
-		slfc_log("[SLFC] reconfigure %ux%u -> %ux%u, %s", ip.encodeWidth, vh, ip.encodeWidth, ph,
-		         mode == kMode444 ? "4:4:4" : "4:2:2");
+		slfc_log("[SLFC] reconfigure %ux%u -> %ux%u, %s", ip.encodeWidth, vh, ip.encodeWidth, ph, mode_name(mode));
 	}
 	if (ip.darHeight == vh) ip.darHeight = ph;
 	ip.encodeHeight = ph;
@@ -821,6 +856,7 @@ static bool packed_qmap(const NV_ENC_PIC_PARAMS *p, int mode, NV_ENC_PIC_PARAMS 
 				if (py < g.h) continue;
 				uint32_t r = py - g.h;
 				if (mode == kMode444) sy = r;
+				else if (mode == kMode444f) sy = (r / g.w) * 2 * g.w + r % g.w;   // the inset the Cb block belongs to
 				else if (mode == kMode422) { sy = 2 * r + 1; sx = (px % (g.w / 2)) * 2; }
 				else continue;
 				sy = std::min(sy, g.h - 1); sx = std::min(sx, g.w - 1);
@@ -1025,7 +1061,7 @@ static NVENCSTATUS NVENCAPI hook_Encode(void *encoder, NV_ENC_PIC_PARAMS *p)
 	if (g_frames % 1440 == 0) {
 		slfc_log("[SLFC] %llu frames, %llu packed (%s); our part of EncodePicture avg %.3f ms max %.3f ms",
 		         (unsigned long long)g_frames, (unsigned long long)g_packed,
-		         mode == kMode444 ? "4:4:4" : mode == kMode422 ? "4:2:2" : "copy", g_ms_sum / 1440.0, g_ms_max);
+		         mode_name(mode), g_ms_sum / 1440.0, g_ms_max);
 		g_ms_sum = 0; g_ms_max = 0;
 	}
 	return r;
