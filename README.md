@@ -5,21 +5,27 @@ Full-colour HEVC for Steam Link VR on the **Steam Frame**: colour at full resolu
 bleeding.
 
 The Frame's hardware video decoder only handles 4:2:0 HEVC, so the extra colour travels inside a taller 4:2:0 picture
-(about a third taller for 4:2:2, twice as tall for 4:4:4). The headset part rebuilds the full-colour picture before
+(about a third taller for 4:2:2, twice as tall for 4:4:4, 1.5x for 4:4:4 only where you look). The headset part rebuilds the full-colour picture before
 SteamVR's compositor shows it. Steam Link keeps doing everything else as usual: its foveation, eye tracking,
 networking, pacing and bitrate setting. It is still HEVC, encoded by Steam Link's own NVENC session.
 
 **What you get**
 
 - 4:4:4 or 4:2:2 colour from Steam Link's HEVC stream, switchable live.
+- 4:4:4 only where you look (`444f`, new in 0.4.0): full colour in Steam Link's sharp gaze insets, Steam Link's own
+  4:2:0 around them. The same colour where it counts, for a picture 1.5x tall instead of 2x.
 - Colour handled the way Steam Link handles it: its colour filter and luma adjustment, so thin coloured detail keeps
   its brightness.
 - Steam Link's foveation applied to the colour too (the bits still go where you look).
 - A 64x64 tiled 4:4:4 layout, so each area's colour is coded at that area's own quality.
+- Optional (0.4.0, all off by default): SLFC's own adaptive quantisation (cleaner flat areas, no extra encode time),
+  NVENC two-pass and AQ, and two in-memory Steam Link pacing switches (faster recovery after a hitch, no encoder reset
+  on a slow frame).
 
 **Costs** (measured in Elite Dangerous, Steam Frame at 144 Hz)
 
-- Latency: about 0.5 to 3 ms more than stock HEVC, nearly all in decoding the taller picture on the Frame.
+- Latency: about 0.5 to 3 ms more than stock HEVC, nearly all in decoding the taller picture on the Frame (less with
+  `444f`, whose picture is shorter).
 - Battery: the headset rebuilds each picture on its GPU, about 12-13 W against 9-10 W for stock HEVC (measured over
   Wi-Fi; the real difference may be smaller, measurements to follow).
 - The taller picture needs more bits for the same detail; a higher Steam Link bandwidth target helps.
@@ -29,7 +35,7 @@ networking, pacing and bitrate setting. It is still HEVC, encoded by Steam Link'
 - Windows 10 or 11 PC with an **NVIDIA** GPU (Steam Link encodes with NVENC; this hooks that encoder).
 - SteamVR with Steam Link, and a Steam Frame.
 - On the Frame: the **[Steam Link Pyrowave](https://github.com/Minty245/Pyrowave-Steam-Link)** Frame package, version
-  1.1.0 or newer, installed with full colour enabled. Its headset layer does the rebuilding for both projects. You do
+  1.1.0 or newer (1.2.0 or newer for `444f`), installed with full colour enabled. Its headset layer does the rebuilding for both projects. You do
   not need to use the Pyrowave codec itself.
 
 ## Install
@@ -51,7 +57,7 @@ networking, pacing and bitrate setting. It is still HEVC, encoded by Steam Link'
 
 Copy `settings.example.txt` to `%LOCALAPPDATA%\SteamLinkFullColour\settings.txt`. Changes apply within a second.
 
-- `mode`: `422` (default), `444`, or `off` (Steam Link's own 4:2:0 stream). 4:4:4 needs a stream whose width and
+- `mode`: `422` (default), `444`, `444f`, or `off` (Steam Link's own 4:2:0 stream). 4:4:4 needs a stream whose width and
   height are multiples of 64, with the doubled height at most 8192 (the Frame's decoder limit); otherwise
   that stream uses 4:2:2.
 - `mode=444f`: 4:4:4 only in the sharp area you're looking at (Steam Link's gaze insets), with Steam Link's own
@@ -61,8 +67,19 @@ Copy `settings.example.txt` to `%LOCALAPPDATA%\SteamLinkFullColour\settings.txt`
 - `luma_adjust`: `1` (default) keeps the brightness of thin coloured detail exact in 4:2:2.
 - `colour_qp`: a quality offset for the colour; positive spends fewer bits on colour, negative more.
 
-Optional extras, all off by default. They are the same features qaLink offers, so if you use qaLink, turn each one
-on in one place only.
+### Optional: picture quality (all off by default)
+
+- `adaptive`: `1` turns on SLFC's own adaptive quantisation: flat areas (sky, walls, gradients) get more bits and
+  busy, detailed areas fewer, where the errors are hidden. It does the job of NVENC's `aq` in a small GPU pass instead
+  of inside NVENC (about 0.1 ms per frame, no extra encode time), and it keeps Steam Link's foveation (the periphery
+  stays cheap). `adaptive_strength` is `0.2`–`3` (default `1.0`). Switches live. Use it instead of `aq`, not with it.
+- `two_pass`: `1` turns on NVENC's two-pass rate control (quarter-resolution first pass).
+- `aq`: `1` turns on NVENC's spatial adaptive quantisation; `aq_strength` is `1`–`15` (`0` = NVENC's default).
+- Two-pass and AQ add encode time (more with the taller full colour picture), and apply from the next stream start.
+
+### Optional: Steam Link pacing (all off by default)
+
+The same features qaLink offers, so if you use qaLink, turn each one on in one place only.
 
 - `faster_recovery`: `1` makes Steam Link's frame pacing come back 4x faster after a hitch.
 - `no_slow_reset`: `1` stops Steam Link restarting its encoder (with a full keyframe) whenever handing a frame to
@@ -70,13 +87,6 @@ on in one place only.
 - These two change Steam Link's code in memory while it runs, never the file on disk. They switch live; `0` puts
   Steam Link's own code back, and so does restarting SteamVR. If a Steam Link update changes that code, the log says
   "not found" and Steam Link runs as normal.
-- `adaptive`: `1` turns on SLFC's own adaptive quantisation: flat areas (sky, walls, gradients) get more bits and
-  busy, detailed areas fewer, where the errors are hidden. It does the job of NVENC's `aq` in a small GPU pass instead
-  of inside NVENC, so it adds no encode time, and it keeps Steam Link's foveation (the periphery stays cheap).
-  `adaptive_strength` is `0.2`–`3` (default `1.0`). Switches live. Use it instead of `aq`, not with it.
-- `two_pass`: `1` turns on NVENC's two-pass rate control (quarter-resolution first pass).
-- `aq`: `1` turns on NVENC's spatial adaptive quantisation; `aq_strength` is `1`–`15` (`0` = NVENC's default).
-- Two-pass and AQ add encode time (more with the taller full colour picture), and apply from the next stream start.
 
 ## Uninstall
 
@@ -87,8 +97,10 @@ on in one place only.
 
 - **Logs:** PC `%LOCALAPPDATA%\SteamLinkFullColour\logs\slfc.log`; headset `/tmp/slp_layer/` ("HEVC FULL COLOUR"
   lines).
-- **Scrambled or striped picture:** the Frame part is missing, too old, or full colour is not enabled on the
-  headset. Set `mode=off` until it is.
+- **Scrambled or striped picture:** the Frame part is missing, too old (`444f` needs 1.2.0), or full colour is not
+  enabled on the headset. Set `mode=off` until it is.
+- **Is an option on?** `slfc.log` repeats the settings whenever `settings.txt` changes. `adaptive` also logs
+  `adaptive quantisation ready` once it runs, and the pacing switches log `[vrlink patch] ... on`.
 - **Steam Link stops with "Frame N not in expected state":** a rare failure at stream start, seen when SteamVR, the
   stream and a game all start at once. Restart SteamVR. If it happens with a recent version, please open an issue
   with `slfc.log` and the time it happened.
@@ -101,7 +113,10 @@ on in one place only.
   own colour conversion, and encodes it with Steam Link's NVENC session. A small SEI marker in the stream carries the
   layout. The QP map is extended so foveation covers the colour planes. A one-time check compares its brightness
   with Steam Link's own picture and falls back to Steam Link's picture if they disagree. Codecs other than HEVC, and
-  sizes the encoder refuses, pass through untouched.
+  sizes the encoder refuses, pass through untouched. With `adaptive`, a small compute pass measures each block's
+  detail and adds QP offsets to the same map a frame later, without waiting on the GPU. The pacing switches
+  (`pc/driver/vrlink_patch.h`, shared with Steam Link Pyrowave) find their spot in Steam Link's code by byte pattern
+  and change it in memory only.
 - **Frame:** Steam Link Pyrowave's headset layer sees the marker, rebuilds a 10-bit full-colour image from each
   decoded picture on the GPU and hands it to vrcompositor in place of the 4:2:0 picture (`frame/decoder/unpack.comp`
   and `frame/layer/slp_emu.inc.c` in that project).
