@@ -1,1 +1,18 @@
-dist/
+# Only what's needed to build from the repo is tracked. Everything else stays local.
+
+# build output
+/dist/
+/build/
+
+# local logs and test files
+*.log
+*.raw
+
+# editors and OS
+.vs/
+.vscode/
+*.user
+*.suo
+Thumbs.db
+desktop.ini
+.DS_Store
