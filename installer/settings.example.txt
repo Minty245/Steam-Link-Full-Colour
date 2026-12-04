@@ -19,6 +19,12 @@ no_slow_reset=0
 # two_pass: 1 = NVENC two-pass rate control (quarter-resolution first pass). Better bit allocation, but adds encode time
 #   (more with the taller full colour picture). Applies from the next stream start.
 two_pass=0
+# adaptive: 1 = SLFC's own adaptive quantisation: flat areas (sky, walls, gradients) get more bits, busy detailed
+#   areas fewer, like NVENC's aq but measured on the GPU in a fraction of a millisecond, so it adds no encode time.
+#   Works with Steam Link's foveation (the periphery stays cheap). Live. Use it instead of aq=1, not together.
+adaptive=0
+# adaptive_strength: 0.2-3, default 1.0 (about 1 quality step per doubling of detail). Try 0.5-1.5.
+adaptive_strength=1.0
 # aq: 1 = NVENC spatial adaptive quantisation (more bits for flat areas, fewer for busy ones). aq_strength 1-15, 0 = NVENC's
 #   default. Applies from the next stream start.
 aq=0

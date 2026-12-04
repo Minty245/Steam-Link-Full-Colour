@@ -70,6 +70,10 @@ on in one place only.
 - These two change Steam Link's code in memory while it runs, never the file on disk. They switch live; `0` puts
   Steam Link's own code back, and so does restarting SteamVR. If a Steam Link update changes that code, the log says
   "not found" and Steam Link runs as normal.
+- `adaptive`: `1` turns on SLFC's own adaptive quantisation: flat areas (sky, walls, gradients) get more bits and
+  busy, detailed areas fewer, where the errors are hidden. It does the job of NVENC's `aq` in a small GPU pass instead
+  of inside NVENC, so it adds no encode time, and it keeps Steam Link's foveation (the periphery stays cheap).
+  `adaptive_strength` is `0.2`–`3` (default `1.0`). Switches live. Use it instead of `aq`, not with it.
 - `two_pass`: `1` turns on NVENC's two-pass rate control (quarter-resolution first pass).
 - `aq`: `1` turns on NVENC's spatial adaptive quantisation; `aq_strength` is `1`–`15` (`0` = NVENC's default).
 - Two-pass and AQ add encode time (more with the taller full colour picture), and apply from the next stream start.

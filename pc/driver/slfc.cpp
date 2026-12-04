@@ -32,6 +32,7 @@
 #include <cwchar>
 #include <map>
 #include <mutex>
+#include <cmath>
 #include <set>
 #include <string>
 #include <thread>
@@ -109,6 +110,8 @@ static double now_ms()
 //   faster_recovery=0         0.4.0: Steam Link's pacing recovers 4x faster after a stall (vrlink_patch.h), live
 //   no_slow_reset=0           0.4.0: no NVENC reset + keyframe when a submit takes over 10 ms (vrlink_patch.h), live
 //   two_pass=0                0.4.0: NVENC two-pass rate control (quarter-resolution first pass), from the next stream
+//   adaptive=0                0.4.0: SLFC's own adaptive quantisation (detail-based QP offsets in the QP map), live
+//   adaptive_strength=1.0     0.4.0: its strength (0.2-3; x264-like scale: 1.0 = about 1 QP per 2x detail)
 //   aq=0, aq_strength=0       0.4.0: NVENC spatial adaptive quantisation, strength 1-15 (0 = NVENC's auto), next stream
 // ---------------------------------------------------------------------------------------------------------------
 // Layout codes (the SEI marker's mode byte). 2 was 0.1.x's 4:4:4 (Cr split into left / right halves in the chroma
@@ -122,6 +125,7 @@ static const char *mode_name(int m)
 struct Settings {
 	int mode = kMode422; int luma_adjust = 1; int colour_qp = 0;
 	int faster_recovery = 0, no_slow_reset = 0, two_pass = 0, aq = 0, aq_strength = 0;
+	int adaptive = 0; float adaptive_strength = 1.0f;
 };
 static Settings g_set;
 
@@ -161,6 +165,8 @@ static void settings_poll()
 			else if (!strcmp(k, "colour_qp") || !strcmp(k, "color_qp")) s.colour_qp = std::max(-10, std::min(20, atoi(v)));
 			else if (!strcmp(k, "faster_recovery")) s.faster_recovery = atoi(v) != 0;
 			else if (!strcmp(k, "no_slow_reset")) s.no_slow_reset = atoi(v) != 0;
+			else if (!strcmp(k, "adaptive")) s.adaptive = atoi(v) != 0;
+			else if (!strcmp(k, "adaptive_strength")) s.adaptive_strength = std::max(0.2f, std::min(3.0f, (float)atof(v)));
 			else if (!strcmp(k, "two_pass")) s.two_pass = atoi(v) != 0;
 			else if (!strcmp(k, "aq")) s.aq = atoi(v) != 0;
 			else if (!strcmp(k, "aq_strength")) s.aq_strength = std::max(0, std::min(15, atoi(v)));
@@ -171,6 +177,7 @@ static void settings_poll()
 	slfc_log("[SLFC] settings%s: mode %s, luma adjustment %s, colour QP offset %+d", has ? "" : " (no settings.txt: defaults)",
 	         s.mode < 0 ? "off (stock 4:2:0)" : mode_name(s.mode), s.luma_adjust ? "on" : "off",
 	         s.colour_qp);
+	if (s.adaptive) slfc_log("[SLFC]   SLFC adaptive quantisation on, strength %.2f", s.adaptive_strength);
 	if (s.faster_recovery || s.no_slow_reset || s.two_pass || s.aq)
 		slfc_log("[SLFC]   faster recovery %s, no slow reset %s, two-pass %s, spatial AQ %s (strength %d; two-pass and AQ from the next stream)",
 		         s.faster_recovery ? "on" : "off", s.no_slow_reset ? "on" : "off", s.two_pass ? "on" : "off",
@@ -287,6 +294,7 @@ static HRESULT WINAPI hook_D3D11CreateDevice(IDXGIAdapter *adapter, D3D_DRIVER_T
 struct Slot {
 	ID3D11Texture2D *tex = nullptr;
 	ID3D11RenderTargetView *rtv_y = nullptr, *rtv_uv = nullptr;
+	ID3D11ShaderResourceView *srv_y = nullptr;   // 0.4.0: luma for the adaptive-quantisation pass
 	NV_ENC_REGISTERED_PTR reg = nullptr;
 	NV_ENC_INPUT_PTR mapped = nullptr;
 	NV_ENC_OUTPUT_PTR out = nullptr;   // bitstream buffer of the encode that uses it (unmapped when locked)
@@ -317,6 +325,14 @@ struct Gpu {
 	void *encoder = nullptr;                      // NVENC session our slots are registered with
 	Slot slot[8];
 	bool failed = false;
+	// 0.4.0: adaptive quantisation. Per QP-map cell, the detail (log2 of the mean 8x8 luma variance) of the packed
+	// picture, read back a frame or two later without waiting.
+	ID3D11ComputeShader *cs_act = nullptr;
+	ID3D11Buffer *act_cb = nullptr, *act_buf = nullptr, *act_stage[3] = {};
+	ID3D11UnorderedAccessView *act_uav = nullptr;
+	uint32_t act_cell = 0, act_cw = 0, act_ch = 0, act_ph = 0;   // layout of act_buf
+	bool act_busy[3] = {}, act_failed = false;
+	int act_next = 0;
 };
 static Gpu g;
 static uint64_t g_frames = 0, g_packed = 0, g_fail = 0;
@@ -434,6 +450,42 @@ float2 ps_uv(float4 p : SV_Position) : SV_Target
     return float2(0.5, 0.5);
 }
 
+// 0.4.0 adaptive quantisation: one group per QP-map cell (16, 32 or 64 px); each thread takes one 8x8 patch of the
+// packed luma and its variance (10-bit codes); the cell's value is log2(mean patch variance + 1). Patch variances
+// rather than the whole cell's, so a smooth gradient counts as flat.
+cbuffer A : register(b1) { uint AW, AH, cell, cw; };
+Texture2D<float> pk : register(t4);
+RWStructuredBuffer<float> act : register(u0);
+groupshared float gv[64];
+groupshared uint gn[64];
+[numthreads(64, 1, 1)]
+void cs_act(uint3 gid : SV_GroupID, uint t : SV_GroupIndex)
+{
+    uint n = cell / 8;
+    float v = 0;
+    uint ok = 0;
+    if (t < n * n) {
+        uint2 o = gid.xy * cell + uint2(t % n, t / n) * 8;
+        if (o.x < AW && o.y < AH) {
+            float s = 0, s2 = 0;
+            for (uint y = 0; y < 8; ++y)
+                for (uint x = 0; x < 8; ++x) {
+                    float a = pk.Load(int3(min(o + uint2(x, y), uint2(AW - 1, AH - 1)), 0)) * 1023.0;
+                    s += a; s2 += a * a;
+                }
+            v = max(s2 / 64.0 - (s / 64.0) * (s / 64.0), 0.0);
+            ok = 1;
+        }
+    }
+    gv[t] = v; gn[t] = ok;
+    GroupMemoryBarrierWithGroupSync();
+    if (t == 0) {
+        float sum = 0; uint cnt = 0;
+        for (uint i = 0; i < 64; ++i) { sum += gv[i]; cnt += gn[i]; }
+        act[gid.y * cw + gid.x] = cnt ? log2(sum / cnt + 1.0) : 0.0;
+    }
+}
+
 // fallback: vrlink's own picture on top, black below
 float  ps_y0 (float4 p : SV_Position) : SV_Target { uint2 c = uint2(p.xy); return c.y < H ? srcY.Load(int3(c, 0)) : 0.0; }
 float2 ps_uv0(float4 p : SV_Position) : SV_Target { uint2 c = uint2(p.xy); return c.y < H / 2 ? srcUV.Load(int3(c, 0)) : float2(0.5, 0.5); }
@@ -448,7 +500,7 @@ static void release_slots(bool unregister)
 			if (s.mapped) g_unmap(g.encoder, s.mapped);
 			if (s.reg) g_unregister(g.encoder, s.reg);
 		}
-		rel(s.rtv_y); rel(s.rtv_uv); rel(s.tex);
+		rel(s.rtv_y); rel(s.rtv_uv); rel(s.srv_y); rel(s.tex);
 		s = Slot{};
 	}
 	rel(g.srv_y); rel(g.srv_uv); rel(g.src);
@@ -575,7 +627,7 @@ static bool init_size(void *encoder, uint32_t w, uint32_t h, uint32_t ph)
 		slfc_log("[SLFC] 4:2:2 chroma texture failed");
 		return false;
 	}
-	d.Height = ph; d.BindFlags = D3D11_BIND_RENDER_TARGET;
+	d.Height = ph; d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;   // 0.4.0: read by the AQ pass
 	for (Slot &s : g.slot) {
 		if (FAILED(g.dev->CreateTexture2D(&d, nullptr, &s.tex))) { slfc_log("[SLFC] packed texture failed"); return false; }
 		D3D11_RENDER_TARGET_VIEW_DESC rd = {};
@@ -584,6 +636,9 @@ static bool init_size(void *encoder, uint32_t w, uint32_t h, uint32_t ph)
 		if (FAILED(g.dev->CreateRenderTargetView(s.tex, &rd, &s.rtv_y))) { slfc_log("[SLFC] luma RTV failed"); return false; }
 		rd.Format = DXGI_FORMAT_R16G16_UNORM;
 		if (FAILED(g.dev->CreateRenderTargetView(s.tex, &rd, &s.rtv_uv))) { slfc_log("[SLFC] chroma RTV failed"); return false; }
+		D3D11_SHADER_RESOURCE_VIEW_DESC yd = {};
+		yd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D; yd.Texture2D.MipLevels = 1; yd.Format = DXGI_FORMAT_R16_UNORM;
+		if (FAILED(g.dev->CreateShaderResourceView(s.tex, &yd, &s.srv_y))) s.srv_y = nullptr;   // AQ just stays off
 		NV_ENC_REGISTER_RESOURCE rr = {};
 		rr.version = NV_ENC_REGISTER_RESOURCE_VER;
 		rr.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
@@ -627,6 +682,106 @@ static void draw(ID3D11RenderTargetView *rtv, ID3D11PixelShader *ps, uint32_t vw
 	g.ctx1->OMSetRenderTargets(1, &none, nullptr);
 }
 
+// ---- 0.4.0 adaptive quantisation ----
+static uint32_t g_aq_cell = 0;               // QP-map cell size of this frame (0 = no map from Steam Link: AQ off)
+static struct {
+	std::vector<float> e;                     // detail per cell, last frame read back
+	uint32_t cell = 0, cw = 0, ch = 0, ph = 0;
+	uint64_t frame = 0;
+} g_act;
+
+static bool aq_resources(uint32_t cell, uint32_t cw, uint32_t ch)
+{
+	if (g.act_failed) return false;
+	if (!g.cs_act) {
+		ID3DBlob *b = nullptr;
+		bool ok = compile("cs_act", "cs_5_0", &b) && SUCCEEDED(g.dev->CreateComputeShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g.cs_act));
+		rel(b);
+		D3D11_BUFFER_DESC cd = {16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+		if (!ok || FAILED(g.dev->CreateBuffer(&cd, nullptr, &g.act_cb))) {
+			slfc_log("[SLFC] adaptive quantisation: compute shader unavailable - off");
+			g.act_failed = true;
+			return false;
+		}
+	}
+	if (g.act_buf && g.act_cell == cell && g.act_cw == cw && g.act_ch == ch) return true;
+	rel(g.act_uav); rel(g.act_buf);
+	for (auto &st : g.act_stage) rel(st);
+	for (bool &b : g.act_busy) b = false;
+	D3D11_BUFFER_DESC bd = {};
+	bd.ByteWidth = cw * ch * 4; bd.Usage = D3D11_USAGE_DEFAULT; bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+	bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED; bd.StructureByteStride = 4;
+	D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+	ud.Format = DXGI_FORMAT_UNKNOWN; ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER; ud.Buffer.NumElements = cw * ch;
+	bool ok = SUCCEEDED(g.dev->CreateBuffer(&bd, nullptr, &g.act_buf)) && SUCCEEDED(g.dev->CreateUnorderedAccessView(g.act_buf, &ud, &g.act_uav));
+	D3D11_BUFFER_DESC sd = {};
+	sd.ByteWidth = cw * ch * 4; sd.Usage = D3D11_USAGE_STAGING; sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+	for (auto &st : g.act_stage) ok = ok && SUCCEEDED(g.dev->CreateBuffer(&sd, nullptr, &st));
+	if (!ok) { slfc_log("[SLFC] adaptive quantisation: buffers failed - off"); g.act_failed = true; return false; }
+	g.act_cell = cell; g.act_cw = cw; g.act_ch = ch;
+	slfc_log("[SLFC] adaptive quantisation ready: %ux%u cells of %u px", cw, ch, cell);
+	return true;
+}
+
+// With our state swapped in and the context lock held: collect a finished measurement (never waits), then measure
+// this frame's packed luma.
+static void aq_pass(Slot *s)
+{
+	if (!g_set.adaptive || !g_aq_cell || !s->srv_y) return;
+	uint32_t c = g_aq_cell, cw = (g.w + c - 1) / c, ch = (g.ph + c - 1) / c;
+	if (!aq_resources(c, cw, ch)) return;
+	for (int k = 0; k < 3; ++k) {
+		if (!g.act_busy[k]) continue;
+		D3D11_MAPPED_SUBRESOURCE m;
+		if (g.ctx1->Map(g.act_stage[k], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m) != S_OK) continue;
+		g_act.e.assign(static_cast<const float *>(m.pData), static_cast<const float *>(m.pData) + cw * ch);
+		g.ctx1->Unmap(g.act_stage[k], 0);
+		g.act_busy[k] = false;
+		g_act.cell = c; g_act.cw = cw; g_act.ch = ch; g_act.ph = g.act_ph; g_act.frame = g_frames;
+	}
+	int k = g.act_next;
+	if (g.act_busy[k]) return;   // all three still in flight: skip measuring this frame
+	uint32_t cb[4] = {g.w, g.ph, c, cw};
+	g.ctx1->UpdateSubresource(g.act_cb, 0, nullptr, cb, 0, 0);
+	g.ctx1->CSSetShader(g.cs_act, nullptr, 0);
+	g.ctx1->CSSetConstantBuffers(1, 1, &g.act_cb);
+	g.ctx1->CSSetShaderResources(4, 1, &s->srv_y);
+	g.ctx1->CSSetUnorderedAccessViews(0, 1, &g.act_uav, nullptr);
+	g.ctx1->Dispatch(cw, ch, 1);
+	ID3D11ShaderResourceView *ns = nullptr;
+	ID3D11UnorderedAccessView *nu = nullptr;
+	g.ctx1->CSSetShaderResources(4, 1, &ns);
+	g.ctx1->CSSetUnorderedAccessViews(0, 1, &nu, nullptr);
+	g.ctx1->CopyResource(g.act_stage[k], g.act_buf);
+	g.act_busy[k] = true;
+	g.act_ph = g.ph;
+	g.act_next = (k + 1) % 3;
+}
+
+// Add the offsets to a QP map of cw x ch cells (cell c). Mean-centred (bits move, the average QP stays), x264's
+// variance AQ scale (about 1 QP per doubling of detail at strength 1), clamped to +-8. Where Steam Link's map already
+// makes an area cheaper (foveation, delta > 0), flat areas get half the boost so the periphery stays cheap.
+static void aq_apply(int8_t *map, const int8_t *vr, uint32_t c, uint32_t cw, uint32_t ch)
+{
+	if (!g_set.adaptive) return;
+	if (g_act.cell != c || g_act.cw != cw || g_act.ch != ch || g_act.ph != g.ph || g_act.e.empty() || g_frames - g_act.frame > 8)
+		return;   // nothing measured for this layout yet (first frames, or after a size change)
+	// Cells with almost no detail (variance under ~1 code: the black area outside the lens view, padding) are left
+	// alone and kept out of the average: they cost nearly nothing either way and would pull every real area worse.
+	double sum = 0;
+	size_t n = 0;
+	for (float v : g_act.e) if (v >= 1.0f) { sum += v; n++; }
+	if (!n) return;
+	const float mean = (float)(sum / n), k = 1.0397f * g_set.adaptive_strength;
+	for (uint32_t i = 0; i < cw * ch; ++i) {
+		if (g_act.e[i] < 1.0f) continue;
+		float d = k * (g_act.e[i] - mean);
+		if (d < 0 && vr && vr[i] > 0) d *= 0.5f;
+		int v = map[i] + (int)std::lround(std::max(-8.0f, std::min(8.0f, d)));
+		map[i] = (int8_t)std::max(-51, std::min(51, v));
+	}
+}
+
 // Fill a slot. Runs on vrlink's encoder thread with vrlink's immediate context. mode kModeCopy uses vrlink's picture.
 static Slot *build(ID3D11Texture2D *vr, int mode)
 {
@@ -667,6 +822,7 @@ static Slot *build(ID3D11Texture2D *vr, int mode)
 	}
 	ID3D11ShaderResourceView *nsrv[4] = {};
 	g.ctx1->PSSetShaderResources(0, 4, nsrv);
+	aq_pass(s);   // 0.4.0
 	g.ctx1->SwapDeviceContextState(prev, nullptr);
 	if (g.mt) g.mt->Leave();   // 0.2.5
 	rel(prev);
@@ -878,6 +1034,15 @@ static NVENCSTATUS NVENCAPI hook_Reconfigure(void *encoder, NV_ENC_RECONFIGURE_P
 	return rs;
 }
 
+// 0.4.0: the cell size of Steam Link's QP map for this picture (16, 32 or 64), 0 if it sent none
+static uint32_t qmap_cell(const NV_ENC_PIC_PARAMS *p)
+{
+	if (!p->qpDeltaMap || !p->qpDeltaMapSize) return 0;
+	for (uint32_t c : {16u, 32u, 64u})
+		if (((p->inputWidth + c - 1) / c) * ((p->inputHeight + c - 1) / c) == p->qpDeltaMapSize) return c;
+	return 0;
+}
+
 // QP delta map for the packed picture: every row takes the value of the source pixel its contents come from, so
 // Steam Link's foveation applies to the colour planes too; colour_qp is added on the colour rows.
 static std::vector<int8_t> g_qmap;
@@ -903,6 +1068,11 @@ static bool packed_qmap(const NV_ENC_PIC_PARAMS *p, int mode, NV_ENC_PIC_PARAMS 
 				int v = p->qpDeltaMap[(sy / c) * cw + sx / c] + g_set.colour_qp;
 				g_qmap[(size_t)ry * cw + rx] = (int8_t)std::max(-51, std::min(51, v));
 			}
+		if (g_set.adaptive) {   // 0.4.0
+			static std::vector<int8_t> base;
+			base = g_qmap;
+			aq_apply(g_qmap.data(), base.data(), c, cw, tch);
+		}
 		q->qpDeltaMap = g_qmap.data();
 		q->qpDeltaMapSize = (uint32_t)g_qmap.size();
 		return true;
@@ -1032,6 +1202,11 @@ static NVENCSTATUS NVENCAPI hook_Encode(void *encoder, NV_ENC_PIC_PARAMS *p)
 			mode = kModeCopy;
 		}
 		if (ok && g_chk.bad_w == p->inputWidth && g_chk.bad_h == p->inputHeight) mode = kModeCopy;
+		g_aq_cell = qmap_cell(p);   // 0.4.0
+		if (g_set.adaptive && !g_aq_cell) {
+			static bool told;
+			if (!told) { told = true; slfc_log("[SLFC] adaptive quantisation: Steam Link sent no QP map, so it has nothing to add to - off"); }
+		}
 		if (ok) s = build(static_cast<ID3D11Texture2D *>(vr), mode);
 		if (s) check_alignment(static_cast<ID3D11Texture2D *>(vr), s, mode);
 	}

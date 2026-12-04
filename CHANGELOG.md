@@ -4,7 +4,9 @@
   picture 1.5x tall instead of 2x (layout code 4). Needs the Steam Link Pyrowave Frame package 1.2.0 or newer.
   Optional extras, all off by default: `faster_recovery` and `no_slow_reset` (live, in-memory changes to Steam Link's
   pacing; each found by a code pattern and left alone if it doesn't match), `two_pass` and `aq` / `aq_strength`
-  (NVENC rate control, HEVC streams, from the next stream start).
+  (NVENC rate control, HEVC streams, from the next stream start), and `adaptive` / `adaptive_strength`: SLFC's own
+  adaptive quantisation, detail measured per QP-map cell on the GPU and added to the QP map a frame later (no
+  stall, no extra NVENC work).
 - **0.3.0** (2026-11-17): first public release. Needs the Steam Link Pyrowave 1.1.0 Frame package with full colour
   on the headset.
 - **0.2.5**: hold vrlink's immediate-context lock around our D3D11 work; log device loss
