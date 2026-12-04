@@ -1,6 +1,6 @@
 # Changelog
 
-- **0.4.0** (unreleased): `mode=444f`: 4:4:4 only in the gaze insets, Steam Link's own 4:2:0 in the wide views; the
+- **0.4.0** (2026-12-04): `mode=444f`: 4:4:4 only in the gaze insets, Steam Link's own 4:2:0 in the wide views; the
   picture 1.5x tall instead of 2x (layout code 4). Needs the Steam Link Pyrowave Frame package 1.2.0 or newer.
   Optional extras, all off by default: `faster_recovery` and `no_slow_reset` (live, in-memory changes to Steam Link's
   pacing; each found by a code pattern and left alone if it doesn't match), `two_pass` and `aq` / `aq_strength`
