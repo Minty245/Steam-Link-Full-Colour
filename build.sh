@@ -2,7 +2,7 @@
 # Steam Link Full Colour: build the PC package (cross-compiled with MinGW-w64) into dist/.
 set -e
 cd "$(dirname "$0")"
-VERSION=$(cat VERSION)
+VERSION=${VERSION:-$(cat VERSION)}   # the workflow sets it from the release tag
 OUT=dist/SteamLinkFullColour-PC-$VERSION
 rm -rf "$OUT" "$OUT.zip"
 mkdir -p "$OUT/driver/slfc/bin/win64"

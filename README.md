@@ -110,6 +110,9 @@ on in one place only.
 
 From Linux with MinGW-w64: `./build.sh` produces `dist/SteamLinkFullColour-PC-<version>.zip`.
 
+The GitHub workflow (`.github/workflows/build.yml`) builds on every push (the package is under the run's Artifacts),
+and on a published release builds the tag and attaches the package to the release.
+
 ## AI disclosure
 
 This project was built with substantial help from AI: much of the code, the tools and the documentation were written
