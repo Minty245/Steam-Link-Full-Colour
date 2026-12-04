@@ -120,7 +120,7 @@ static double now_ms()
 enum { kModeCopy = 0, kMode422 = 1, kMode444 = 3, kMode444f = 4 };
 static const char *mode_name(int m)
 {
-	return m == kMode444f ? "4:4:4 in the insets" : m == kMode444 ? "4:4:4" : m == kMode422 ? "4:2:2" : m == kModeCopy ? "copy" : "off";
+	return m == kMode444f ? "4:4:4 in the gaze insets" : m == kMode444 ? "4:4:4" : m == kMode422 ? "4:2:2" : m == kModeCopy ? "copy" : "off";
 }
 struct Settings {
 	int mode = kMode422; int luma_adjust = 1; int colour_qp = 0;
