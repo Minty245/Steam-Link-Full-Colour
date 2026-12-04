@@ -61,6 +61,19 @@ Copy `settings.example.txt` to `%LOCALAPPDATA%\SteamLinkFullColour\settings.txt`
 - `luma_adjust`: `1` (default) keeps the brightness of thin coloured detail exact in 4:2:2.
 - `colour_qp`: a quality offset for the colour; positive spends fewer bits on colour, negative more.
 
+Optional extras, all off by default. They are the same features qaLink offers, so if you use qaLink, turn each one
+on in one place only.
+
+- `faster_recovery`: `1` makes Steam Link's frame pacing come back 4x faster after a hitch.
+- `no_slow_reset`: `1` stops Steam Link restarting its encoder (with a full keyframe) whenever handing a frame to
+  NVENC takes over 10 ms. That's easier to hit with the taller full colour picture.
+- These two change Steam Link's code in memory while it runs, never the file on disk. They switch live; `0` puts
+  Steam Link's own code back, and so does restarting SteamVR. If a Steam Link update changes that code, the log says
+  "not found" and Steam Link runs as normal.
+- `two_pass`: `1` turns on NVENC's two-pass rate control (quarter-resolution first pass).
+- `aq`: `1` turns on NVENC's spatial adaptive quantisation; `aq_strength` is `1`–`15` (`0` = NVENC's default).
+- Two-pass and AQ add encode time (more with the taller full colour picture), and apply from the next stream start.
+
 ## Uninstall
 
 `Uninstall.cmd` in the extracted package. To switch it off without uninstalling, create an empty file

@@ -9,3 +9,17 @@ mode=422
 luma_adjust=1
 # colour_qp: QP offset for the packed colour planes; positive = fewer bits for colour (e.g. 2), negative = more
 colour_qp=0
+# Optional, all off (0) by default. The same features qaLink offers; if qaLink is running, turn each on in one place only.
+# faster_recovery: 1 = Steam Link's pacing comes back 4x faster after a hitch. Live. Changes Steam Link's code in memory
+#   only (never on disk); 0 puts it back.
+faster_recovery=0
+# no_slow_reset: 1 = Steam Link no longer restarts its encoder (with a keyframe) when a frame takes over 10 ms to hand to
+#   NVENC. Live, in memory only like faster_recovery.
+no_slow_reset=0
+# two_pass: 1 = NVENC two-pass rate control (quarter-resolution first pass). Better bit allocation, but adds encode time
+#   (more with the taller full colour picture). Applies from the next stream start.
+two_pass=0
+# aq: 1 = NVENC spatial adaptive quantisation (more bits for flat areas, fewer for busy ones). aq_strength 1-15, 0 = NVENC's
+#   default. Applies from the next stream start.
+aq=0
+aq_strength=0

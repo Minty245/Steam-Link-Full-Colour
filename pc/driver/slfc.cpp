@@ -39,6 +39,7 @@
 
 #include "nvEncodeAPI.h"
 #include "openvr_driver.h"
+#include "vrlink_patch.h"
 
 #ifndef SLFC_VERSION
 #define SLFC_VERSION "dev"
@@ -105,6 +106,10 @@ static double now_ms()
 //   mode=422 | 444 | 444f | off   colour layout (default 422); 444f = 4:4:4 in the gaze insets only (0.4.0)
 //   luma_adjust=1             4:2:2: Steam Link's luma adjustment for our horizontal chroma reconstruction
 //   colour_qp=0               QP offset for the packed colour planes (positive = fewer bits for colour)
+//   faster_recovery=0         0.4.0: Steam Link's pacing recovers 4x faster after a stall (vrlink_patch.h), live
+//   no_slow_reset=0           0.4.0: no NVENC reset + keyframe when a submit takes over 10 ms (vrlink_patch.h), live
+//   two_pass=0                0.4.0: NVENC two-pass rate control (quarter-resolution first pass), from the next stream
+//   aq=0, aq_strength=0       0.4.0: NVENC spatial adaptive quantisation, strength 1-15 (0 = NVENC's auto), next stream
 // ---------------------------------------------------------------------------------------------------------------
 // Layout codes (the SEI marker's mode byte). 2 was 0.1.x's 4:4:4 (Cr split into left / right halves in the chroma
 // planes); 0.2.0 sends 3, the tiled 4:4:4 (see ps_uv). Frame layer v7.32+ reads both. 0.4.0 adds 4: 4:4:4 in the
@@ -114,7 +119,10 @@ static const char *mode_name(int m)
 {
 	return m == kMode444f ? "4:4:4 in the insets" : m == kMode444 ? "4:4:4" : m == kMode422 ? "4:2:2" : m == kModeCopy ? "copy" : "off";
 }
-struct Settings { int mode = kMode422; int luma_adjust = 1; int colour_qp = 0; };
+struct Settings {
+	int mode = kMode422; int luma_adjust = 1; int colour_qp = 0;
+	int faster_recovery = 0, no_slow_reset = 0, two_pass = 0, aq = 0, aq_strength = 0;
+};
 static Settings g_set;
 
 static void settings_poll()
@@ -151,6 +159,11 @@ static void settings_poll()
 				       : !strncmp(v, "off", 3) ? -1 : kMode422;
 			else if (!strcmp(k, "luma_adjust")) s.luma_adjust = atoi(v) != 0;
 			else if (!strcmp(k, "colour_qp") || !strcmp(k, "color_qp")) s.colour_qp = std::max(-10, std::min(20, atoi(v)));
+			else if (!strcmp(k, "faster_recovery")) s.faster_recovery = atoi(v) != 0;
+			else if (!strcmp(k, "no_slow_reset")) s.no_slow_reset = atoi(v) != 0;
+			else if (!strcmp(k, "two_pass")) s.two_pass = atoi(v) != 0;
+			else if (!strcmp(k, "aq")) s.aq = atoi(v) != 0;
+			else if (!strcmp(k, "aq_strength")) s.aq_strength = std::max(0, std::min(15, atoi(v)));
 		}
 		if (f) fclose(f);
 	}
@@ -158,6 +171,10 @@ static void settings_poll()
 	slfc_log("[SLFC] settings%s: mode %s, luma adjustment %s, colour QP offset %+d", has ? "" : " (no settings.txt: defaults)",
 	         s.mode < 0 ? "off (stock 4:2:0)" : mode_name(s.mode), s.luma_adjust ? "on" : "off",
 	         s.colour_qp);
+	if (s.faster_recovery || s.no_slow_reset || s.two_pass || s.aq)
+		slfc_log("[SLFC]   faster recovery %s, no slow reset %s, two-pass %s, spatial AQ %s (strength %d; two-pass and AQ from the next stream)",
+		         s.faster_recovery ? "on" : "off", s.no_slow_reset ? "on" : "off", s.two_pass ? "on" : "off",
+		         s.aq ? "on" : "off", s.aq_strength);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -748,10 +765,32 @@ static void log_reconf(const char *tag, const NV_ENC_RECONFIGURE_PARAMS *p)
 		         c->encodeCodecConfig.hevcConfig.level, c->encodeCodecConfig.hevcConfig.idrPeriod, (int)c->rcParams.qpMapMode);
 }
 
+// 0.4.0: NVENC two-pass and spatial AQ (settings two_pass, aq, aq_strength), HEVC streams only. Latched when a
+// stream starts (NVENC may refuse a rate-control change mid-stream) and put on every config of that stream.
+static struct { bool on; int two_pass, aq, aq_strength; } g_rc;
+static bool rc_apply(NV_ENC_INITIALIZE_PARAMS &ip, NV_ENC_CONFIG &store)
+{
+	if (!g_rc.on || !ip.encodeConfig || memcmp(&ip.encodeGUID, &NV_ENC_CODEC_HEVC_GUID, sizeof(GUID))) return false;
+	if (ip.encodeConfig != &store) store = *ip.encodeConfig;
+	if (g_rc.two_pass) store.rcParams.multiPass = NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
+	if (g_rc.aq) { store.rcParams.enableAQ = 1; store.rcParams.aqStrength = (uint32_t)g_rc.aq_strength; }
+	ip.encodeConfig = &store;
+	return true;
+}
+// a reconfigure that would otherwise go to Steam Link's encoder as it is: same, plus two-pass / AQ when latched
+static NVENCSTATUS reconf_rc(void *encoder, NV_ENC_RECONFIGURE_PARAMS *p)
+{
+	static NV_ENC_CONFIG cfg;
+	if (!g_rc.on || !p || p->version != NV_ENC_RECONFIGURE_PARAMS_VER) return g_reconf(encoder, p);
+	NV_ENC_RECONFIGURE_PARAMS q = *p;
+	if (!rc_apply(q.reInitEncodeParams, cfg)) return g_reconf(encoder, p);
+	return g_reconf(encoder, &q);
+}
+
 static NVENCSTATUS NVENCAPI hook_Reconfigure(void *encoder, NV_ENC_RECONFIGURE_PARAMS *p)
 {
 	if (!g_active.load() || g.failed || !p || p->version != NV_ENC_RECONFIGURE_PARAMS_VER)
-		return g_reconf(encoder, p);
+		return reconf_rc(encoder, p);
 	settings_poll();
 	NV_ENC_RECONFIGURE_PARAMS q = *p;
 	NV_ENC_INITIALIZE_PARAMS &ip = q.reInitEncodeParams;
@@ -765,7 +804,7 @@ static NVENCSTATUS NVENCAPI hook_Reconfigure(void *encoder, NV_ENC_RECONFIGURE_P
 		                         codec_name(ip.encodeGUID));
 		g_cfg_encoder = nullptr;
 		g_applied_mode = -1;
-		return g_reconf(encoder, p);
+		return reconf_rc(encoder, p);
 	}
 	int mode = (vh && !size_failed(ip.encodeWidth, vh)) ? mode_for(ip.encodeWidth, vh, ip.maxEncodeHeight) : -1;
 	if (mode < 0) {
@@ -775,7 +814,7 @@ static NVENCSTATUS NVENCAPI hook_Reconfigure(void *encoder, NV_ENC_RECONFIGURE_P
 		}
 		g_cfg_encoder = nullptr;
 		g_applied_mode = -1;
-		NVENCSTATUS r = g_reconf(encoder, &q);
+		NVENCSTATUS r = reconf_rc(encoder, &q);
 		return r;
 	}
 	g_vr_reconf = *p;
@@ -802,6 +841,7 @@ static NVENCSTATUS NVENCAPI hook_Reconfigure(void *encoder, NV_ENC_RECONFIGURE_P
 		cfg = *ip.encodeConfig;
 		cfg.encodeCodecConfig.hevcConfig.level = NV_ENC_LEVEL_AUTOSELECT;
 		ip.encodeConfig = &cfg;
+		rc_apply(ip, cfg);
 	}
 	// a layout change mid-stream: new sequence (the size changes) and a keyframe
 	if (g_cfg_encoder == encoder && (g_applied_mode != mode || g_cfg_ph != ph)) { q.resetEncoder = 1; q.forceIDR = 1; }
@@ -831,7 +871,7 @@ static NVENCSTATUS NVENCAPI hook_Reconfigure(void *encoder, NV_ENC_RECONFIGURE_P
 	// 0.2.3: the encoder may still be at the packed size from before: back to vrlink's size as a new sequence
 	NV_ENC_RECONFIGURE_PARAMS b = *p;
 	if (was_packed) { b.resetEncoder = 1; b.forceIDR = 1; }
-	NVENCSTATUS rs = g_reconf(encoder, &b);
+	NVENCSTATUS rs = reconf_rc(encoder, &b);
 	slfc_log("[SLFC] back to Steam Link's own %ux%u%s: %s (%d%s%s)", ip.encodeWidth, vh, was_packed ? " (reset)" : "",
 	         rs == NV_ENC_SUCCESS ? "ok" : "FAILED - the stream will likely stop", rs, rs == NV_ENC_SUCCESS ? "" : ": ",
 	         rs == NV_ENC_SUCCESS ? "" : (g_lasterr ? g_lasterr(encoder) : "?"));
@@ -933,6 +973,10 @@ static void check_alignment(ID3D11Texture2D *vr, Slot *s, int mode)
 
 static NVENCSTATUS NVENCAPI hook_Encode(void *encoder, NV_ENC_PIC_PARAMS *p)
 {
+	// 0.4.0: Steam Link pacing patches, switched live (runs on Steam Link's encode thread, which runs the patched code)
+	settings_poll();
+	vrl_patch::set(vrl_patch::kFasterRecovery, g_set.faster_recovery != 0, slfc_log);
+	vrl_patch::set(vrl_patch::kNoSlowReset, g_set.no_slow_reset != 0, slfc_log);
 	// The atlas watch is normally set up when vrlink creates its device; if that happened before this driver was
 	// ready, set it up now (the atlas of the next stream will be found).
 	if (!g_orig_ct2d && g_active.load() && p && p->inputBuffer && !pyrowave_present()) {
@@ -1112,6 +1156,25 @@ static NVENCSTATUS NVENCAPI hook_Init(void *encoder, NV_ENC_INITIALIZE_PARAMS *i
 	g_vr_saved = false;
 	g_cfg_encoder = nullptr;
 	g_applied_mode = -1;
+	// 0.4.0: two-pass / spatial AQ for this stream
+	g_rc = {g_active.load() && (g_set.two_pass || g_set.aq), g_set.two_pass, g_set.aq, g_set.aq_strength};
+	if (g_rc.on && ip && ip->version == NV_ENC_INITIALIZE_PARAMS_VER) {
+		static NV_ENC_CONFIG cfg;
+		NV_ENC_INITIALIZE_PARAMS q = *ip;
+		if (rc_apply(q, cfg)) {
+			NVENCSTATUS r = g_init(encoder, &q);
+			if (r == NV_ENC_SUCCESS) {
+				slfc_log("[SLFC] NVENC%s%s for this stream", g_rc.two_pass ? " two-pass (quarter resolution)" : "",
+				         g_rc.aq ? (g_rc.two_pass ? " + spatial AQ" : " spatial AQ") : "");
+				return r;
+			}
+			slfc_log("[SLFC] NVENC refused two-pass / AQ (%d: %s): Steam Link's own rate control for this stream", r,
+			         g_lasterr ? g_lasterr(encoder) : "?");
+		} else if (!ip->encodeConfig && memcmp(&ip->encodeGUID, &NV_ENC_CODEC_HEVC_GUID, sizeof(GUID)) == 0) {
+			slfc_log("[SLFC] two-pass / AQ: Steam Link gave no encoder config to change - left stock");
+		}
+		g_rc.on = false;
+	}
 	return g_init(encoder, ip);
 }
 
