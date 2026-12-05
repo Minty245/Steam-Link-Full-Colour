@@ -112,6 +112,9 @@ static double now_ms()
 //   two_pass=0                0.4.0: NVENC two-pass rate control (quarter-resolution first pass), from the next stream
 //   adaptive=0                0.4.0: SLFC's own adaptive quantisation (detail-based QP offsets in the QP map), live
 //   adaptive_strength=1.0     0.4.0: its strength (0.2-3; x264-like scale: 1.0 = about 1 QP per 2x detail)
+//   preset=0                  0.5.0: NVENC preset 1-7 instead of Steam Link's (P2); 0 = Steam Link's. Next stream
+//   tuning=0                  0.5.0: ull / ll / hq instead of Steam Link's tuning; 0 = Steam Link's. Next stream
+//   gpu_priority=0            0.5.0: GPU thread priority of Steam Link's D3D11 device, -7..7; 0 = leave it. Live
 //   aq=0, aq_strength=0       0.4.0: NVENC spatial adaptive quantisation, strength 1-15 (0 = NVENC's auto), next stream
 // ---------------------------------------------------------------------------------------------------------------
 // Layout codes (the SEI marker's mode byte). 2 was 0.1.x's 4:4:4 (Cr split into left / right halves in the chroma
@@ -126,6 +129,7 @@ struct Settings {
 	int mode = kMode422; int luma_adjust = 1; int colour_qp = 0;
 	int faster_recovery = 0, no_slow_reset = 0, two_pass = 0, aq = 0, aq_strength = 0;
 	int adaptive = 0; float adaptive_strength = 1.0f;
+	int preset = 0, tuning = 0, gpu_priority = 0;
 };
 static Settings g_set;
 
@@ -166,6 +170,9 @@ static void settings_poll()
 			else if (!strcmp(k, "faster_recovery")) s.faster_recovery = atoi(v) != 0;
 			else if (!strcmp(k, "no_slow_reset")) s.no_slow_reset = atoi(v) != 0;
 			else if (!strcmp(k, "adaptive")) s.adaptive = atoi(v) != 0;
+			else if (!strcmp(k, "preset")) { int n = atoi(v + (v[0] == 'p' || v[0] == 'P')); s.preset = n >= 1 && n <= 7 ? n : 0; }
+			else if (!strcmp(k, "tuning")) s.tuning = !strncmp(v, "ull", 3) ? 3 : !strncmp(v, "ll", 2) ? 2 : !strncmp(v, "hq", 2) ? 1 : 0;
+			else if (!strcmp(k, "gpu_priority")) s.gpu_priority = std::max(-7, std::min(7, atoi(v)));
 			else if (!strcmp(k, "adaptive_strength")) s.adaptive_strength = std::max(0.2f, std::min(3.0f, (float)atof(v)));
 			else if (!strcmp(k, "two_pass")) s.two_pass = atoi(v) != 0;
 			else if (!strcmp(k, "aq")) s.aq = atoi(v) != 0;
@@ -178,6 +185,13 @@ static void settings_poll()
 	         s.mode < 0 ? "off (stock 4:2:0)" : mode_name(s.mode), s.luma_adjust ? "on" : "off",
 	         s.colour_qp);
 	if (s.adaptive) slfc_log("[SLFC]   SLFC adaptive quantisation on, strength %.2f", s.adaptive_strength);
+	if (s.preset || s.tuning || s.gpu_priority) {
+		char pr[16], gp[16];
+		snprintf(pr, sizeof(pr), s.preset ? "P%d" : "Steam Link's", s.preset);
+		snprintf(gp, sizeof(gp), s.gpu_priority ? "%+d" : "unchanged", s.gpu_priority);
+		slfc_log("[SLFC]   NVENC preset %s, tuning %s (both from the next stream), GPU priority %s", pr,
+		         s.tuning == 3 ? "ultra-low latency" : s.tuning == 2 ? "low latency" : s.tuning == 1 ? "high quality" : "Steam Link's", gp);
+	}
 	if (s.faster_recovery || s.no_slow_reset || s.two_pass || s.aq)
 		slfc_log("[SLFC]   faster recovery %s, no slow reset %s, two-pass %s, spatial AQ %s (strength %d; two-pass and AQ from the next stream)",
 		         s.faster_recovery ? "on" : "off", s.no_slow_reset ? "on" : "off", s.two_pass ? "on" : "off",
@@ -570,6 +584,35 @@ static bool make_ps(const char *entry, ID3D11PixelShader **ps)
 }
 
 // Device-level objects (once per vrlink device).
+// 0.5.0: GPU thread priority of Steam Link's D3D11 device (setting gpu_priority, -7..7). Its work (colour conversion,
+// copies, our packing) waits behind the game when the GPU is busy; a higher priority lets it go first. 0 = leave it
+// (or put back what it was). Windows may refuse values above 0 for a process without the "increase scheduling
+// priority" right; the log says so.
+static void gpu_priority_apply(ID3D11Device *dev)
+{
+	static int applied = 0, original = 0;
+	static bool have_original = false, refused = false;
+	const int want = g_set.gpu_priority;
+	if (!dev || want == applied || (refused && want != 0)) return;
+	IDXGIDevice *d = nullptr;
+	if (FAILED(dev->QueryInterface(__uuidof(IDXGIDevice), (void **)&d))) return;
+	INT before = 0;
+	d->GetGPUThreadPriority(&before);
+	if (!have_original) { original = before; have_original = true; }
+	const int target = want ? want : original;
+	HRESULT hr = d->SetGPUThreadPriority(target);
+	INT after = before;
+	d->GetGPUThreadPriority(&after);
+	d->Release();
+	if (SUCCEEDED(hr)) {
+		applied = want;
+		slfc_log("[SLFC] GPU priority of Steam Link's device: %d -> %d%s", before, after, want ? "" : " (its own)");
+	} else {
+		refused = true;
+		slfc_log("[SLFC] GPU priority %+d refused by Windows (0x%08lx); left at %d", target, (unsigned long)hr, after);
+	}
+}
+
 static bool init_device(ID3D11Device *dev)
 {
 	if (g.dev == dev && g.state) return true;
@@ -923,15 +966,58 @@ static void log_reconf(const char *tag, const NV_ENC_RECONFIGURE_PARAMS *p)
 
 // 0.4.0: NVENC two-pass and spatial AQ (settings two_pass, aq, aq_strength), HEVC streams only. Latched when a
 // stream starts (NVENC may refuse a rate-control change mid-stream) and put on every config of that stream.
-static struct { bool on; int two_pass, aq, aq_strength; } g_rc;
+// 0.5.0: also the preset and tuning (settings preset, tuning), the same way.
+static struct { bool on; int two_pass, aq, aq_strength, preset, tuning; } g_rc;
+static const GUID *preset_guid(int n)
+{
+	static const GUID *g[8] = {nullptr, &NV_ENC_PRESET_P1_GUID, &NV_ENC_PRESET_P2_GUID, &NV_ENC_PRESET_P3_GUID, &NV_ENC_PRESET_P4_GUID,
+	                           &NV_ENC_PRESET_P5_GUID, &NV_ENC_PRESET_P6_GUID, &NV_ENC_PRESET_P7_GUID};
+	return n >= 1 && n <= 7 ? g[n] : nullptr;
+}
+static const char *preset_name(const GUID &id)
+{
+	static const char *nm[8] = {"?", "P1", "P2", "P3", "P4", "P5", "P6", "P7"};
+	for (int n = 1; n <= 7; ++n)
+		if (!memcmp(&id, preset_guid(n), sizeof(GUID))) return nm[n];
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"   // only to name them in the log
+	if (!memcmp(&id, &NV_ENC_PRESET_LOW_LATENCY_HQ_GUID, sizeof(GUID))) return "low-latency HQ (legacy)";
+	if (!memcmp(&id, &NV_ENC_PRESET_LOW_LATENCY_HP_GUID, sizeof(GUID))) return "low-latency HP (legacy)";
+#pragma GCC diagnostic pop
+	return "other";
+}
+static const char *tuning_name(int t)
+{
+	return t == 3 ? "ultra-low latency" : t == 2 ? "low latency" : t == 1 ? "high quality" : t == 4 ? "lossless" : "undefined";
+}
 static bool rc_apply(NV_ENC_INITIALIZE_PARAMS &ip, NV_ENC_CONFIG &store)
 {
-	if (!g_rc.on || !ip.encodeConfig || memcmp(&ip.encodeGUID, &NV_ENC_CODEC_HEVC_GUID, sizeof(GUID))) return false;
-	if (ip.encodeConfig != &store) store = *ip.encodeConfig;
-	if (g_rc.two_pass) store.rcParams.multiPass = NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
-	if (g_rc.aq) { store.rcParams.enableAQ = 1; store.rcParams.aqStrength = (uint32_t)g_rc.aq_strength; }
-	ip.encodeConfig = &store;
-	return true;
+	if (!g_rc.on || memcmp(&ip.encodeGUID, &NV_ENC_CODEC_HEVC_GUID, sizeof(GUID))) return false;
+	bool changed = false;
+	if (ip.encodeConfig && (g_rc.two_pass || g_rc.aq)) {
+		if (ip.encodeConfig != &store) store = *ip.encodeConfig;
+		if (g_rc.two_pass) store.rcParams.multiPass = NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
+		if (g_rc.aq) { store.rcParams.enableAQ = 1; store.rcParams.aqStrength = (uint32_t)g_rc.aq_strength; }
+		ip.encodeConfig = &store;
+		changed = true;
+	}
+	if (g_rc.preset) { ip.presetGUID = *preset_guid(g_rc.preset); changed = true; }
+	if (g_rc.tuning) { ip.tuningInfo = (NV_ENC_TUNING_INFO)g_rc.tuning; changed = true; }
+	return changed;
+}
+
+// 0.5.0: Steam Link's own encoder settings at stream start, for latency work
+static void log_encoder_settings(const NV_ENC_INITIALIZE_PARAMS &ip)
+{
+	const NV_ENC_CONFIG *c = ip.encodeConfig;
+	slfc_log("[SLFC] Steam Link's encoder: preset %s, tuning %s, async %u, ptd %u%s", preset_name(ip.presetGUID),
+	         tuning_name((int)ip.tuningInfo), ip.enableEncodeAsync, ip.enablePTD, c ? "" : ", no config (preset defaults)");
+	if (c)
+		slfc_log("[SLFC]   rc mode %d, multi-pass %d, lookahead %u (depth %u), AQ %u/%u (strength %u), P interval %d, gop %u, "
+		         "vbv %u bits, zero reorder delay %u (split-frame encoding: driver's automatic mode)",
+		         (int)c->rcParams.rateControlMode, (int)c->rcParams.multiPass, c->rcParams.enableLookahead,
+		         c->rcParams.lookaheadDepth, c->rcParams.enableAQ, c->rcParams.enableTemporalAQ, c->rcParams.aqStrength,
+		         c->frameIntervalP, c->gopLength, c->rcParams.vbvBufferSize, c->rcParams.zeroReorderDelay);
 }
 // a reconfigure that would otherwise go to Steam Link's encoder as it is: same, plus two-pass / AQ when latched
 static NVENCSTATUS reconf_rc(void *encoder, NV_ENC_RECONFIGURE_PARAMS *p)
@@ -1191,6 +1277,7 @@ static NVENCSTATUS NVENCAPI hook_Encode(void *encoder, NV_ENC_PIC_PARAMS *p)
 		const bool first = !g.state || g.encoder != encoder || g.ph != g_cfg_ph;   // 0.2.4: time the setup
 		const double ts = now_ms();
 		bool ok = dev && init_device(dev);
+		if (ok) gpu_priority_apply(dev);   // 0.5.0
 		const double td = now_ms();
 		ok = ok && init_size(encoder, p->inputWidth, p->inputHeight, g_cfg_ph);
 		if (first) slfc_log("[SLFC] setup on the first packed frame: device %.1f ms, pictures %.1f ms", td - ts, now_ms() - td);
@@ -1331,22 +1418,25 @@ static NVENCSTATUS NVENCAPI hook_Init(void *encoder, NV_ENC_INITIALIZE_PARAMS *i
 	g_vr_saved = false;
 	g_cfg_encoder = nullptr;
 	g_applied_mode = -1;
-	// 0.4.0: two-pass / spatial AQ for this stream
-	g_rc = {g_active.load() && (g_set.two_pass || g_set.aq), g_set.two_pass, g_set.aq, g_set.aq_strength};
+	if (ip && ip->version == NV_ENC_INITIALIZE_PARAMS_VER) log_encoder_settings(*ip);
+	// 0.4.0: two-pass / spatial AQ for this stream; 0.5.0: preset, tuning
+	g_rc = {g_active.load() && (g_set.two_pass || g_set.aq || g_set.preset || g_set.tuning), g_set.two_pass, g_set.aq,
+	        g_set.aq_strength, g_set.preset, g_set.tuning};
 	if (g_rc.on && ip && ip->version == NV_ENC_INITIALIZE_PARAMS_VER) {
 		static NV_ENC_CONFIG cfg;
 		NV_ENC_INITIALIZE_PARAMS q = *ip;
 		if (rc_apply(q, cfg)) {
 			NVENCSTATUS r = g_init(encoder, &q);
 			if (r == NV_ENC_SUCCESS) {
-				slfc_log("[SLFC] NVENC%s%s for this stream", g_rc.two_pass ? " two-pass (quarter resolution)" : "",
-				         g_rc.aq ? (g_rc.two_pass ? " + spatial AQ" : " spatial AQ") : "");
+				slfc_log("[SLFC] NVENC for this stream: preset %s, tuning %s%s%s", preset_name(q.presetGUID),
+				         tuning_name((int)q.tuningInfo), q.encodeConfig && g_rc.two_pass ? ", two-pass (quarter resolution)" : "",
+				         q.encodeConfig && g_rc.aq ? ", spatial AQ" : "");
+				if ((g_rc.two_pass || g_rc.aq) && !ip->encodeConfig)
+					slfc_log("[SLFC]   two-pass / AQ: Steam Link gave no encoder config to change - left stock");
 				return r;
 			}
-			slfc_log("[SLFC] NVENC refused two-pass / AQ (%d: %s): Steam Link's own rate control for this stream", r,
-			         g_lasterr ? g_lasterr(encoder) : "?");
-		} else if (!ip->encodeConfig && memcmp(&ip->encodeGUID, &NV_ENC_CODEC_HEVC_GUID, sizeof(GUID)) == 0) {
-			slfc_log("[SLFC] two-pass / AQ: Steam Link gave no encoder config to change - left stock");
+			slfc_log("[SLFC] NVENC refused our preset / tuning / two-pass / AQ (%d: %s): Steam Link's own settings for this stream",
+			         r, g_lasterr ? g_lasterr(encoder) : "?");
 		}
 		g_rc.on = false;
 	}

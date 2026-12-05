@@ -25,6 +25,16 @@ two_pass=0
 adaptive=0
 # adaptive_strength: 0.2-3, default 1.0 (about 1 quality step per doubling of detail). Try 0.5-1.5.
 adaptive_strength=1.0
+# Encoder latency experiments (0.5.0), all off by default. slfc.log shows Steam Link's own encoder settings at each
+#   stream start ("Steam Link's encoder: ..."). Compare the Enc band in Steam Link's debug graph with each one on/off.
+# preset: 1-7 = NVENC preset P1 (fastest) to P7 (best quality) instead of Steam Link's own (P2); 0 = Steam Link's.
+#   Applies from the next stream start.
+preset=0
+# tuning: ull (ultra-low latency), ll (low latency) or hq instead of Steam Link's own; 0 = Steam Link's. Next stream.
+tuning=0
+# gpu_priority: -7..7, the GPU priority of Steam Link's video work, so it doesn't wait behind the game when the GPU is
+#   busy; 0 = leave it. Live. Windows may refuse values above 0; the log says so.
+gpu_priority=0
 # aq: 1 = NVENC spatial adaptive quantisation (more bits for flat areas, fewer for busy ones). aq_strength 1-15, 0 = NVENC's
 #   default. Applies from the next stream start.
 aq=0

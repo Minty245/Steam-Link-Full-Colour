@@ -1,5 +1,9 @@
 # Changelog
 
+- **0.5.0** (unreleased): encoder latency experiments, all off by default. At each stream start the log lists Steam
+  Link's own encoder settings (preset, tuning, multi-pass, lookahead, AQ, P interval, VBV). `preset` (P1-P7) and
+  `tuning` (ull / ll / hq) replace Steam Link's from the next stream start, falling back to its own if NVENC refuses;
+  `gpu_priority` (-7..7, live) sets the GPU priority of Steam Link's D3D11 device.
 - **0.4.0** (2026-12-04): `mode=444f`: 4:4:4 only in the gaze insets, Steam Link's own 4:2:0 in the wide views; the
   picture 1.5x tall instead of 2x (layout code 4). Needs the Steam Link Pyrowave Frame package 1.2.0 or newer.
   Optional extras, all off by default: `faster_recovery` and `no_slow_reset` (live, in-memory changes to Steam Link's

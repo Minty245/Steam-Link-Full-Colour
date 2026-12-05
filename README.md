@@ -77,6 +77,20 @@ Copy `settings.example.txt` to `%LOCALAPPDATA%\SteamLinkFullColour\settings.txt`
 - `aq`: `1` turns on NVENC's spatial adaptive quantisation; `aq_strength` is `1`–`15` (`0` = NVENC's default).
 - Two-pass and AQ add encode time (more with the taller full colour picture), and apply from the next stream start.
 
+### Optional: encoder latency experiments (0.5.0, all off by default)
+
+At each stream start, `slfc.log` lists Steam Link's own encoder settings (`Steam Link's encoder: preset ..., tuning
+...`). Compare the Enc band in Steam Link's debug graph with each option on and off.
+
+- `preset`: `1`–`7` uses NVENC preset P1 (fastest) to P7 (best quality) instead of Steam Link's own (P2); `0` =
+  Steam Link's. Applies from the next stream start.
+- `tuning`: `ull` (ultra-low latency), `ll` (low latency) or `hq` instead of Steam Link's own; `0` = Steam Link's.
+  Applies from the next stream start.
+- `gpu_priority`: `-7`–`7`, the GPU priority of Steam Link's video work (its colour conversion and copies, and SLFC's
+  packing), so it doesn't wait behind the game when the GPU is busy; `0` = leave it. Switches live. Windows may
+  refuse values above 0; the log says so.
+- If NVENC refuses a preset or tuning, that stream runs with Steam Link's own settings (logged).
+
 ### Optional: Steam Link pacing (all off by default)
 
 The same features qaLink offers, so if you use qaLink, turn each one on in one place only.
